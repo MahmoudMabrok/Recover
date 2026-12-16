@@ -49,12 +49,15 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.documentfile.provider.DocumentFile
 import coil.compose.AsyncImage
+import coil.request.ImageRequest
+import coil.size.Precision
 import top.mo3ta.recover.data.classify.FileClassifier
 import top.mo3ta.recover.data.model.FileKind
 import top.mo3ta.recover.data.model.FileSource
 import top.mo3ta.recover.data.model.FileStatus
 import top.mo3ta.recover.data.model.IntegrityStatus
 import top.mo3ta.recover.data.model.ScannedFile
+import top.mo3ta.recover.data.perf.PerformanceProfile
 import top.mo3ta.recover.data.recovery.CarvedPreviewCache
 import top.mo3ta.recover.ui.theme.LocalRecoverColors
 import java.text.SimpleDateFormat
@@ -262,17 +265,42 @@ fun EmptyStateView(
     }
 }
 
+private val modifiedDateFormatter = object : ThreadLocal<SimpleDateFormat>() {
+    override fun initialValue(): SimpleDateFormat =
+        SimpleDateFormat("dd MMM yyyy, HH:mm", Locale.getDefault())
+}
+
+private val shortDateFormatter = object : ThreadLocal<SimpleDateFormat>() {
+    override fun initialValue(): SimpleDateFormat =
+        SimpleDateFormat("dd MMM, HH:mm", Locale.getDefault())
+}
+
 fun formatModifiedDate(dateModifiedSec: Long): String {
     if (dateModifiedSec <= 0) return "Unknown date"
-    val format = SimpleDateFormat("dd MMM yyyy, HH:mm", Locale.getDefault())
-    return format.format(Date(dateModifiedSec * 1000))
+    return modifiedDateFormatter.get()!!.format(Date(dateModifiedSec * 1000))
 }
 
 fun formatShortDate(dateModifiedSec: Long): String {
     if (dateModifiedSec <= 0) return "Unknown"
-    val format = SimpleDateFormat("dd MMM, HH:mm", Locale.getDefault())
-    return format.format(Date(dateModifiedSec * 1000))
+    return shortDateFormatter.get()!!.format(Date(dateModifiedSec * 1000))
 }
+
+/**
+ * Builds a downsampled Coil [ImageRequest] bounded to [maxPx] so high-megapixel camera photos
+ * never decode at full resolution into grid tiles or low-RAM heaps.
+ */
+fun boundedImageRequest(
+    context: Context,
+    data: Any,
+    maxPx: Int,
+    allowRgb565: Boolean,
+): ImageRequest = ImageRequest.Builder(context)
+    .data(data)
+    .size(maxPx, maxPx)
+    .precision(Precision.INEXACT)
+    .allowRgb565(allowRgb565)
+    .crossfade(false)
+    .build()
 
 fun formatSize(bytes: Long): String = FileClassifier.formatSize(bytes)
 
@@ -315,7 +343,9 @@ fun FileThumbnail(
     file: ScannedFile,
     modifier: Modifier = Modifier,
     iconSize: Dp = 36.dp,
+    profile: PerformanceProfile = PerformanceProfile.STANDARD,
 ) {
+    val context = LocalContext.current
     val accent = kindAccentColor(file.kind)
     val placeholderBg = MaterialTheme.colorScheme.surfaceContainer
 
@@ -327,13 +357,22 @@ fun FileThumbnail(
             file.source == FileSource.CARVED_IMAGE -> CarvedThumbnail(
                 file = file,
                 iconSize = iconSize,
+                profile = profile,
                 modifier = Modifier.fillMaxSize(),
             )
             file.kind == FileKind.IMAGE -> {
                 var failed by remember(file.dedupKey) { mutableStateOf(false) }
                 if (!failed) {
+                    val request = remember(file.uriString, profile.thumbnailMaxPx) {
+                        boundedImageRequest(
+                            context = context,
+                            data = Uri.parse(file.uriString),
+                            maxPx = profile.thumbnailMaxPx,
+                            allowRgb565 = profile.useRgb565Thumbnails,
+                        )
+                    }
                     AsyncImage(
-                        model = Uri.parse(file.uriString),
+                        model = request,
                         contentDescription = file.name,
                         contentScale = ContentScale.Crop,
                         onError = { failed = true },
@@ -375,20 +414,34 @@ fun CarvedThumbnail(
     file: ScannedFile,
     modifier: Modifier = Modifier,
     iconSize: Dp = 36.dp,
+    profile: PerformanceProfile = PerformanceProfile.STANDARD,
 ) {
     val context = LocalContext.current
     var model by remember(file.dedupKey) { mutableStateOf<Any?>(null) }
     var failed by remember(file.dedupKey) { mutableStateOf(false) }
     LaunchedEffect(file.dedupKey) {
         if (file.kind == FileKind.IMAGE) {
-            model = CarvedPreviewCache.extract(context, file)
+            model = CarvedPreviewCache.extract(
+                context = context,
+                file = file,
+                maxExtractBytes = profile.maxGridThumbnailExtractBytes,
+                profile = profile,
+            )
         }
     }
     Box(modifier, contentAlignment = Alignment.Center) {
         val current = model
         if (current != null && file.kind == FileKind.IMAGE && !failed) {
+            val request = remember(current, profile.thumbnailMaxPx) {
+                boundedImageRequest(
+                    context = context,
+                    data = current,
+                    maxPx = profile.thumbnailMaxPx,
+                    allowRgb565 = profile.useRgb565Thumbnails,
+                )
+            }
             AsyncImage(
-                model = current,
+                model = request,
                 contentDescription = file.name,
                 contentScale = ContentScale.Crop,
                 onError = { failed = true },

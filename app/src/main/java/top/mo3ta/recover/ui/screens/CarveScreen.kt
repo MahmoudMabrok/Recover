@@ -59,7 +59,7 @@ import top.mo3ta.recover.ui.RecoveryViewModel
 import top.mo3ta.recover.ui.ScanUiState
 import top.mo3ta.recover.ui.theme.LocalRecoverColors
 
-private val SupportedCarveFormats = listOf("JPEG", "PNG", "WebP", "MP4", "WAV", "PDF", "ZIP", "SQLite")
+private val SupportedCarveFormats = listOf("JPEG", "PNG", "WebP", "GIF", "HEIC", "MP4", "MOV", "M4A", "WAV", "PDF", "ZIP", "SQLite")
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable

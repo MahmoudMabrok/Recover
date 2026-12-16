@@ -5,25 +5,28 @@ import android.content.Context
 import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import top.mo3ta.recover.data.classify.FileClassifier
 import top.mo3ta.recover.data.model.FileSource
 import top.mo3ta.recover.data.model.ScannedFile
 
 /**
- * Queries MediaStore for images, videos, audio and non-media files (documents).
- * Trash state (IS_TRASHED) is only available on API 30+; on older versions trashed
- * items simply appear as normal indexed files.
+ * Cooperative, suspending MediaStore scanner for images, videos, audio and documents.
+ * Uses `suspend (ScannedFile) -> Unit` so callers can flush Room batches incrementally,
+ * stream live UI progress, and cancel immediately without buffering huge libraries in RAM.
  */
 class MediaStoreScanner(private val context: Context) {
 
-    fun scan(onFile: (ScannedFile) -> Unit) {
+    suspend fun scan(onFile: suspend (ScannedFile) -> Unit) {
         queryCollection(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, onFile)
         queryCollection(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, onFile)
         queryCollection(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, onFile)
         queryDocuments(onFile)
     }
 
-    private fun queryCollection(collection: Uri, onFile: (ScannedFile) -> Unit) {
+    private suspend fun queryCollection(collection: Uri, onFile: suspend (ScannedFile) -> Unit) {
+        currentCoroutineContext().ensureActive()
         val projection = mutableListOf(
             MediaStore.MediaColumns._ID,
             MediaStore.MediaColumns.DISPLAY_NAME,
@@ -65,7 +68,9 @@ class MediaStoreScanner(private val context: Context) {
                 it.getColumnIndex(MediaStore.MediaColumns.IS_TRASHED)
             } else -1
 
+            var rowCount = 0
             while (it.moveToNext()) {
+                if ((rowCount++ and 31) == 0) currentCoroutineContext().ensureActive()
                 val name = it.getString(nameCol) ?: continue
                 val size = if (it.isNull(sizeCol)) 0L else it.getLong(sizeCol)
                 val mime = it.getString(mimeCol).orEmpty()
@@ -89,22 +94,14 @@ class MediaStoreScanner(private val context: Context) {
                         status = FileClassifier.statusFor(name, trashed, inMediaStore = true),
                         source = FileSource.MEDIASTORE,
                         uriString = uri.toString(),
-                    )
+                    ),
                 )
             }
         }
     }
 
-    /**
-     * Non-media files (documents, downloads) via the Files collection.
-     *
-     * Note: on Android 13+ non-media files in shared storage are only visible to
-     * apps holding `MANAGE_EXTERNAL_STORAGE`; media/visual permissions do not
-     * cover PDFs in Download. This query therefore returns what the platform
-     * exposes and is complemented by SAF folder scanning (the Download
-     * quick-pick) for full document coverage.
-     */
-    private fun queryDocuments(onFile: (ScannedFile) -> Unit) {
+    private suspend fun queryDocuments(onFile: suspend (ScannedFile) -> Unit) {
+        currentCoroutineContext().ensureActive()
         val collection = MediaStore.Files.getContentUri("external")
         val projection = mutableListOf(
             MediaStore.Files.FileColumns._ID,
@@ -121,8 +118,6 @@ class MediaStoreScanner(private val context: Context) {
             projection += MediaStore.Files.FileColumns.IS_TRASHED
         }
 
-        // MEDIA_TYPE_NONE covers most documents; some providers report a media
-        // type for documents, so also match common document MIME types.
         val selection = buildString {
             append("${MediaStore.Files.FileColumns.MEDIA_TYPE} = ?")
             if (documentMimeTypes.isNotEmpty()) {
@@ -159,7 +154,9 @@ class MediaStoreScanner(private val context: Context) {
                 it.getColumnIndex(MediaStore.MediaColumns.IS_TRASHED)
             } else -1
 
+            var rowCount = 0
             while (it.moveToNext()) {
+                if ((rowCount++ and 31) == 0) currentCoroutineContext().ensureActive()
                 val name = it.getString(nameCol) ?: continue
                 val size = if (it.isNull(sizeCol)) 0L else it.getLong(sizeCol)
                 if (size <= 0L) continue
@@ -184,14 +181,13 @@ class MediaStoreScanner(private val context: Context) {
                         status = FileClassifier.statusFor(name, trashed, inMediaStore = true),
                         source = FileSource.MEDIASTORE,
                         uriString = uri.toString(),
-                    )
+                    ),
                 )
             }
         }
     }
 
     private companion object {
-        /** Document MIME types worth querying even when MediaStore reports a media type. */
         val documentMimeTypes = listOf(
             "application/pdf",
             "text/plain",

@@ -230,7 +230,11 @@ private fun HistoryMetric(
     }
 }
 
+private val historyDateFormatter = object : ThreadLocal<SimpleDateFormat>() {
+    override fun initialValue(): SimpleDateFormat =
+        SimpleDateFormat("dd MMM yyyy, HH:mm", Locale.getDefault())
+}
+
 private fun formatRecordDate(ms: Long): String {
-    val format = SimpleDateFormat("dd MMM yyyy, HH:mm", Locale.getDefault())
-    return format.format(Date(ms))
+    return historyDateFormatter.get()!!.format(Date(ms))
 }

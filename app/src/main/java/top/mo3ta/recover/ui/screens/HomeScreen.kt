@@ -85,7 +85,7 @@ private val QuickPickFolders = listOf(
     "Internal storage" to "primary:",
 )
 
-private val CarveFormats = listOf("JPEG", "PNG", "WebP", "MP4", "WAV", "PDF", "ZIP", "SQLite")
+private val CarveFormats = listOf("JPEG", "PNG", "WebP", "GIF", "HEIC", "MP4", "MOV", "M4A", "WAV", "PDF", "ZIP", "SQLite")
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable

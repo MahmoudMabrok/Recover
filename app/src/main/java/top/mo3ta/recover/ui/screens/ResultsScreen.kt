@@ -71,6 +71,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -80,10 +81,14 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import top.mo3ta.recover.data.model.FileKind
 import top.mo3ta.recover.data.model.FileSource
 import top.mo3ta.recover.data.model.FileStatus
 import top.mo3ta.recover.data.model.ScannedFile
+import top.mo3ta.recover.data.perf.PerformanceProfile
 import top.mo3ta.recover.ui.RecoveryUiState
 import top.mo3ta.recover.ui.RecoveryViewModel
 import top.mo3ta.recover.ui.theme.LocalRecoverColors
@@ -114,10 +119,20 @@ fun ResultsScreen(
     val duplicateKeys by viewModel.duplicateKeys.collectAsState()
 
     var query by remember { mutableStateOf("") }
+    var debouncedQuery by remember { mutableStateOf("") }
     var filter by remember(initialFilter) { mutableStateOf(initialFilter) }
     var sort by remember { mutableStateOf(SortOrder.DATE_DESC) }
     var sortMenuOpen by remember { mutableStateOf(false) }
     var isListView by remember { mutableStateOf(false) }
+
+    LaunchedEffect(query) {
+        if (query.isEmpty()) {
+            debouncedQuery = ""
+        } else {
+            delay(150)
+            debouncedQuery = query
+        }
+    }
 
     val filterRowState = rememberLazyListState()
     LaunchedEffect(initialFilter) {
@@ -127,51 +142,64 @@ fun ResultsScreen(
         }
     }
 
-    val filterCounts = remember(files, duplicateKeys) {
-        mapOf(
-            ResultFilter.ALL to files.size,
-            ResultFilter.PHOTOS to files.count { it.kind == FileKind.IMAGE },
-            ResultFilter.VIDEOS to files.count { it.kind == FileKind.VIDEO },
-            ResultFilter.DOCUMENTS to files.count { it.kind == FileKind.DOCUMENT },
-            ResultFilter.AUDIO to files.count { it.kind == FileKind.AUDIO },
-            ResultFilter.TRASH to files.count { it.status == FileStatus.TRASHED },
-            ResultFilter.ORPHANED to files.count {
-                it.status == FileStatus.ORPHANED || it.status == FileStatus.HIDDEN
-            },
-            ResultFilter.CARVED to files.count { it.source == FileSource.CARVED_IMAGE },
-            ResultFilter.DUPLICATES to files.count { it.dedupKey in duplicateKeys },
-        )
+    val filterCounts by produceState(
+        initialValue = emptyMap<ResultFilter, Int>(),
+        key1 = files,
+        key2 = duplicateKeys,
+    ) {
+        value = withContext(Dispatchers.Default) {
+            mapOf(
+                ResultFilter.ALL to files.size,
+                ResultFilter.PHOTOS to files.count { it.kind == FileKind.IMAGE },
+                ResultFilter.VIDEOS to files.count { it.kind == FileKind.VIDEO },
+                ResultFilter.DOCUMENTS to files.count { it.kind == FileKind.DOCUMENT },
+                ResultFilter.AUDIO to files.count { it.kind == FileKind.AUDIO },
+                ResultFilter.TRASH to files.count { it.status == FileStatus.TRASHED },
+                ResultFilter.ORPHANED to files.count {
+                    it.status == FileStatus.ORPHANED || it.status == FileStatus.HIDDEN
+                },
+                ResultFilter.CARVED to files.count { it.source == FileSource.CARVED_IMAGE },
+                ResultFilter.DUPLICATES to files.count { it.dedupKey in duplicateKeys },
+            )
+        }
     }
 
-    val visible = remember(files, query, filter, sort, duplicateKeys) {
-        val comparator: Comparator<ScannedFile> = when (sort) {
-            SortOrder.DATE_DESC -> compareByDescending { it.dateModifiedSec }
-            SortOrder.DATE_ASC -> compareBy { it.dateModifiedSec }
-            SortOrder.SIZE_DESC -> compareByDescending { it.sizeBytes }
-            SortOrder.SIZE_ASC -> compareBy { it.sizeBytes }
-            SortOrder.NAME -> compareBy { it.name.lowercase() }
-        }
-        files.asSequence()
-            .filter { file ->
-                val matchesQuery = query.isBlank() ||
-                    file.name.contains(query, ignoreCase = true) ||
-                    file.folder.contains(query, ignoreCase = true)
-                val matchesFilter = when (filter) {
-                    ResultFilter.ALL -> true
-                    ResultFilter.PHOTOS -> file.kind == FileKind.IMAGE
-                    ResultFilter.VIDEOS -> file.kind == FileKind.VIDEO
-                    ResultFilter.DOCUMENTS -> file.kind == FileKind.DOCUMENT
-                    ResultFilter.AUDIO -> file.kind == FileKind.AUDIO
-                    ResultFilter.TRASH -> file.status == FileStatus.TRASHED
-                    ResultFilter.ORPHANED ->
-                        file.status == FileStatus.ORPHANED || file.status == FileStatus.HIDDEN
-                    ResultFilter.CARVED -> file.source == FileSource.CARVED_IMAGE
-                    ResultFilter.DUPLICATES -> file.dedupKey in duplicateKeys
-                }
-                matchesQuery && matchesFilter
+    val visible by produceState(
+        initialValue = emptyList<ScannedFile>(),
+        key1 = files,
+        key2 = debouncedQuery,
+        key3 = Triple(filter, sort, duplicateKeys),
+    ) {
+        value = withContext(Dispatchers.Default) {
+            val comparator: Comparator<ScannedFile> = when (sort) {
+                SortOrder.DATE_DESC -> compareByDescending { it.dateModifiedSec }
+                SortOrder.DATE_ASC -> compareBy { it.dateModifiedSec }
+                SortOrder.SIZE_DESC -> compareByDescending { it.sizeBytes }
+                SortOrder.SIZE_ASC -> compareBy { it.sizeBytes }
+                SortOrder.NAME -> compareBy { it.name.lowercase() }
             }
-            .sortedWith(comparator)
-            .toList()
+            files.asSequence()
+                .filter { file ->
+                    val matchesQuery = debouncedQuery.isBlank() ||
+                        file.name.contains(debouncedQuery, ignoreCase = true) ||
+                        file.folder.contains(debouncedQuery, ignoreCase = true)
+                    val matchesFilter = when (filter) {
+                        ResultFilter.ALL -> true
+                        ResultFilter.PHOTOS -> file.kind == FileKind.IMAGE
+                        ResultFilter.VIDEOS -> file.kind == FileKind.VIDEO
+                        ResultFilter.DOCUMENTS -> file.kind == FileKind.DOCUMENT
+                        ResultFilter.AUDIO -> file.kind == FileKind.AUDIO
+                        ResultFilter.TRASH -> file.status == FileStatus.TRASHED
+                        ResultFilter.ORPHANED ->
+                            file.status == FileStatus.ORPHANED || file.status == FileStatus.HIDDEN
+                        ResultFilter.CARVED -> file.source == FileSource.CARVED_IMAGE
+                        ResultFilter.DUPLICATES -> file.dedupKey in duplicateKeys
+                    }
+                    matchesQuery && matchesFilter
+                }
+                .sortedWith(comparator)
+                .toList()
+        }
     }
 
     val selectedSizeBytes = remember(files, selection) {
@@ -536,11 +564,12 @@ fun ResultsScreen(
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                     modifier = Modifier.fillMaxSize(),
                 ) {
-                    items(visible, key = { it.dedupKey }) { file ->
+                    items(visible, key = { it.dedupKey }, contentType = { it.kind }) { file ->
                         FileListRow(
                             file = file,
                             selected = file.dedupKey in selection,
                             isDuplicate = file.dedupKey in duplicateKeys,
+                            profile = viewModel.performanceProfile,
                             onToggle = { viewModel.toggleSelection(file.dedupKey) },
                             onPreview = { onPreview(file) },
                         )
@@ -554,11 +583,12 @@ fun ResultsScreen(
                     contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 20.dp),
                     modifier = Modifier.fillMaxSize(),
                 ) {
-                    items(visible, key = { it.dedupKey }) { file ->
+                    items(visible, key = { it.dedupKey }, contentType = { it.kind }) { file ->
                         FileGridCard(
                             file = file,
                             selected = file.dedupKey in selection,
                             isDuplicate = file.dedupKey in duplicateKeys,
+                            profile = viewModel.performanceProfile,
                             onToggle = { viewModel.toggleSelection(file.dedupKey) },
                             onPreview = { onPreview(file) },
                         )
@@ -575,6 +605,7 @@ private fun FileGridCard(
     file: ScannedFile,
     selected: Boolean,
     isDuplicate: Boolean,
+    profile: PerformanceProfile,
     onToggle: () -> Unit,
     onPreview: () -> Unit,
 ) {
@@ -601,6 +632,7 @@ private fun FileGridCard(
                     file = file,
                     modifier = Modifier.fillMaxSize(),
                     iconSize = 36.dp,
+                    profile = profile,
                 )
 
                 // Subtle selection tint when checked
@@ -699,6 +731,7 @@ private fun FileListRow(
     file: ScannedFile,
     selected: Boolean,
     isDuplicate: Boolean,
+    profile: PerformanceProfile,
     onToggle: () -> Unit,
     onPreview: () -> Unit,
 ) {
@@ -725,6 +758,7 @@ private fun FileListRow(
             FileThumbnail(
                 file = file,
                 iconSize = 26.dp,
+                profile = profile,
                 modifier = Modifier
                     .size(58.dp)
                     .clip(RoundedCornerShape(10.dp)),

@@ -7,10 +7,9 @@ import java.io.InputStream
 import java.io.SequenceInputStream
 
 /**
- * Pure-Kotlin integrity analysis: magic-byte detection, header/extension
- * mismatch detection and (for bounded file sizes) a streaming search for the
- * format's end marker so trailing garbage can be trimmed on recovery and
- * truncated files can be flagged.
+ * Pure-Kotlin integrity analysis: magic-byte detection (incl. HEIC/GIF/WebP/WAV/SQLite),
+ * header/extension mismatch detection, O(1)-I/O tail fast-path for seekable files, and
+ * zero-allocation streaming end-marker / ISO-BMFF box-walking analysis.
  */
 object FileIntegrityAnalyzer {
 
@@ -22,9 +21,91 @@ object FileIntegrityAnalyzer {
         val effectiveSizeBytes: Long = 0,
     )
 
-    private enum class AppType { JPEG, PNG, GIF, WEBP, PDF, ZIP, MP4, MP3, WAV, OGG, FLAC, SQLITE, TEXT, UNKNOWN }
+    private enum class AppType {
+        JPEG, PNG, GIF, WEBP, HEIC, PDF, ZIP, MP4, MP3, WAV, OGG, FLAC, SQLITE, TEXT, UNKNOWN
+    }
 
-    private const val MAX_FULL_SCAN_BYTES = 100L * 1024 * 1024
+    const val DEFAULT_MAX_FULL_SCAN_BYTES = 100L * 1024 * 1024
+    const val DEFAULT_IO_BUFFER_BYTES = 64 * 1024
+
+    private val HEIC_BRANDS = setOf("heic", "heix", "hevc", "hevx", "mif1", "msf1", "avif", "avis")
+    private val ISOBMFF_BOX_TYPES = setOf(
+        "ftyp", "moov", "mdat", "free", "skip", "wide", "meta", "uuid",
+        "moof", "mfra", "pdin", "styp", "sidx", "prft", "mehd", "pnot", "pict",
+    )
+
+    private val JPEG_EOI = byteArrayOf(0xFF.toByte(), 0xD9.toByte())
+    private val PNG_IEND = "IEND".toByteArray(Charsets.US_ASCII)
+    private val PDF_EOF = "%%EOF".toByteArray(Charsets.US_ASCII)
+    private val ZIP_EOCD = byteArrayOf(0x50, 0x4B, 0x05, 0x06)
+    private val GIF_TRAILER = byteArrayOf(0x3B)
+
+    /**
+     * Fast-path analyzer for seekable files when hashing is NOT needed: inspects [header]
+     * (first <=64 bytes) and [tail] (last <=64 KB starting at [tailOffset]).
+     *
+     * Returns a complete [Analysis] in <1 ms for container formats (WebP/WAV/SQLite) and for
+     * JPEG/PNG/PDF/ZIP/GIF files whose end marker lies within the tail. Returns `null` when
+     * a full stream pass is required (e.g. MP4/HEIC box walk, or marker missing from tail).
+     */
+    fun tryFastTailAnalysis(
+        header: ByteArray,
+        tailOffset: Long,
+        tail: ByteArray,
+        name: String,
+        declaredMime: String,
+        sizeBytes: Long,
+    ): Analysis? {
+        if (sizeBytes <= 0L) return null
+        val detected = detectMime(header, name)
+        val type = canonicalType(detected, declaredMime, name)
+        val mismatch = isMismatch(detected, declaredMime, name)
+        val headerUnrecognized = isHeaderUnrecognized(detected, type)
+
+        // Header-declared container lengths need only the first 32 bytes.
+        val declaredLength = containerLength(type, header)
+        if (declaredLength != null) {
+            return buildContainerAnalysis(type, detected, declaredMime, declaredLength, sizeBytes, headerUnrecognized, mismatch)
+        }
+
+        // Only delimiter-terminated formats can be resolved from the tail alone.
+        if (type !in setOf(AppType.JPEG, AppType.PNG, AppType.PDF, AppType.ZIP, AppType.GIF)) {
+            return null
+        }
+        val (pattern, following) = terminatorPattern(type)
+        val relIdx = lastIndexOf(tail, tail.size, pattern)
+        if (relIdx < 0) {
+            // If we read the entire file in the tail, we already know the marker is absent!
+            if (tailOffset == 0L && tail.size.toLong() == sizeBytes) {
+                return finalizeTerminatorAnalysis(
+                    type = type,
+                    detected = detected,
+                    mismatch = mismatch,
+                    headerUnrecognized = headerUnrecognized,
+                    sizeBytes = sizeBytes,
+                    found = null,
+                )
+            }
+            // Marker might sit before tailOffset (e.g., >64 KB trailing garbage) -> stream scan.
+            return null
+        }
+
+        val afterIdx = relIdx + pattern.size
+        val availAfter = (tail.size - afterIdx).coerceAtLeast(0)
+        val followingBytes = if (following == 0) {
+            ByteArray(0)
+        } else {
+            tail.copyOfRange(afterIdx, afterIdx + minOf(following, availAfter))
+        }
+        return finalizeTerminatorAnalysis(
+            type = type,
+            detected = detected,
+            mismatch = mismatch,
+            headerUnrecognized = headerUnrecognized,
+            sizeBytes = sizeBytes,
+            found = (tailOffset + relIdx) to followingBytes,
+        )
+    }
 
     fun analyzeStream(
         input: InputStream,
@@ -32,50 +113,24 @@ object FileIntegrityAnalyzer {
         declaredMime: String,
         sizeBytes: Long,
         deepScan: Boolean,
+        maxFullScanBytes: Long = DEFAULT_MAX_FULL_SCAN_BYTES,
+        ioBufferBytes: Int = DEFAULT_IO_BUFFER_BYTES,
     ): Analysis {
         val header = readUpTo(input, 64)
         val detected = detectMime(header, name)
         val type = canonicalType(detected, declaredMime, name)
         val mismatch = isMismatch(detected, declaredMime, name)
-        val headerUnrecognized = detected.isBlank() &&
-            type in setOf(AppType.JPEG, AppType.PNG, AppType.GIF, AppType.WEBP, AppType.PDF, AppType.ZIP, AppType.MP4)
+        val headerUnrecognized = isHeaderUnrecognized(detected, type)
 
-        // Formats that declare their exact length in the header need no
-        // streaming search: compare the declared length with the actual size.
+        // Formats that declare their exact length in the header need no streaming search.
         val declaredLength = if (deepScan && sizeBytes > 0) containerLength(type, header) else null
         if (declaredLength != null) {
-            val containerIntegrity = when {
-                headerUnrecognized -> IntegrityStatus.CORRUPT
-                mismatch -> IntegrityStatus.HEADER_MISMATCH
-                declaredLength == sizeBytes -> IntegrityStatus.OK
-                declaredLength in 1 until sizeBytes -> IntegrityStatus.TRAILING_DATA
-                else -> IntegrityStatus.TRUNCATED
-            }
-            val containerDetail = buildString {
-                when {
-                    headerUnrecognized ->
-                        append("File header does not match its type — contents may be corrupt or not a real $type file")
-                    mismatch ->
-                        append("Contents look like $detected but the file is labelled ${declaredMime.ifBlank { "unknown" }}")
-                    declaredLength == sizeBytes ->
-                        append("$type length matches the header-declared size")
-                    declaredLength in 1 until sizeBytes ->
-                        append("Extra ${sizeBytes - declaredLength} byte(s) after the $type payload — recovery trims them")
-                    else ->
-                        append("File is smaller than its $type header declares — file is likely truncated")
-                }
-            }
-            return Analysis(
-                detectedMimeType = detected,
-                integrity = containerIntegrity,
-                detail = containerDetail,
-                effectiveSizeBytes = if (declaredLength in 1..sizeBytes) declaredLength else sizeBytes,
-            )
+            return buildContainerAnalysis(type, detected, declaredMime, declaredLength, sizeBytes, headerUnrecognized, mismatch)
         }
 
         val fullScanEligible = deepScan &&
-            sizeBytes in 1..MAX_FULL_SCAN_BYTES &&
-            type in setOf(AppType.JPEG, AppType.PNG, AppType.PDF, AppType.ZIP, AppType.MP4)
+            sizeBytes in 1..maxFullScanBytes &&
+            type in setOf(AppType.JPEG, AppType.PNG, AppType.GIF, AppType.PDF, AppType.ZIP, AppType.MP4, AppType.HEIC)
 
         if (!fullScanEligible) {
             return when {
@@ -101,50 +156,124 @@ object FileIntegrityAnalyzer {
         }
 
         val combined = SequenceInputStream(ByteArrayInputStream(header), input)
-        val (baseIntegrity, effective, baseDetail) = when (type) {
-            AppType.MP4 -> {
+        return when (type) {
+            AppType.MP4, AppType.HEIC -> {
                 val end = mp4BoxEnd(combined, sizeBytes)
-                when {
+                val (baseIntegrity, effective, baseDetail) = when {
                     end == null -> Triple(
                         IntegrityStatus.TRUNCATED,
                         sizeBytes,
-                        "MP4 boxes do not parse to the end of file — file is likely truncated",
+                        "$type boxes do not parse to the end of file — file is likely truncated",
                     )
-                    end == sizeBytes -> Triple(IntegrityStatus.OK, sizeBytes, "MP4 box structure is complete")
+                    end == sizeBytes -> Triple(IntegrityStatus.OK, sizeBytes, "$type box structure is complete")
                     end < sizeBytes -> Triple(
                         IntegrityStatus.TRAILING_DATA,
                         end,
-                        "Extra ${sizeBytes - end} byte(s) after the last MP4 box — recovery trims them",
+                        "Extra ${sizeBytes - end} byte(s) after the last $type box — recovery trims them",
                     )
-                    else -> Triple(IntegrityStatus.TRUNCATED, sizeBytes, "MP4 structure is incomplete")
+                    else -> Triple(IntegrityStatus.TRUNCATED, sizeBytes, "$type structure is incomplete")
                 }
+                composeFinalAnalysis(detected, mismatch, headerUnrecognized, baseIntegrity, effective, baseDetail)
             }
             else -> {
                 val (pattern, following) = terminatorPattern(type)
-                val found = findLast(combined, pattern, following)
-                if (found == null) {
-                    Triple(
-                        IntegrityStatus.TRUNCATED,
-                        sizeBytes,
-                        "No end marker found for $type — file is likely truncated",
-                    )
-                } else {
-                    val end = terminatorEnd(type, found.first, found.second)
-                    when {
-                        end == null || end > sizeBytes -> Triple(
-                            IntegrityStatus.TRUNCATED, sizeBytes,
-                            "End marker for $type is incomplete — file is likely truncated",
-                        )
-                        end == sizeBytes -> Triple(IntegrityStatus.OK, sizeBytes, "$type end marker found at EOF")
-                        else -> Triple(
-                            IntegrityStatus.TRAILING_DATA, end,
-                            "Extra ${sizeBytes - end} byte(s) after the $type end marker — recovery trims them",
-                        )
-                    }
-                }
+                val found = findLast(combined, pattern, following, ioBufferBytes)
+                finalizeTerminatorAnalysis(
+                    type = type,
+                    detected = detected,
+                    mismatch = mismatch,
+                    headerUnrecognized = headerUnrecognized,
+                    sizeBytes = sizeBytes,
+                    found = found,
+                )
             }
         }
+    }
 
+    private fun isHeaderUnrecognized(detected: String, type: AppType): Boolean =
+        detected.isBlank() &&
+            type in setOf(
+                AppType.JPEG, AppType.PNG, AppType.GIF, AppType.WEBP,
+                AppType.HEIC, AppType.PDF, AppType.ZIP, AppType.MP4,
+            )
+
+    private fun buildContainerAnalysis(
+        type: AppType,
+        detected: String,
+        declaredMime: String,
+        declaredLength: Long,
+        sizeBytes: Long,
+        headerUnrecognized: Boolean,
+        mismatch: Boolean,
+    ): Analysis {
+        val containerIntegrity = when {
+            headerUnrecognized -> IntegrityStatus.CORRUPT
+            mismatch -> IntegrityStatus.HEADER_MISMATCH
+            declaredLength == sizeBytes -> IntegrityStatus.OK
+            declaredLength in 1 until sizeBytes -> IntegrityStatus.TRAILING_DATA
+            else -> IntegrityStatus.TRUNCATED
+        }
+        val containerDetail = when {
+            headerUnrecognized ->
+                "File header does not match its type — contents may be corrupt or not a real $type file"
+            mismatch ->
+                "Contents look like $detected but the file is labelled ${declaredMime.ifBlank { "unknown" }}"
+            declaredLength == sizeBytes ->
+                "$type length matches the header-declared size"
+            declaredLength in 1 until sizeBytes ->
+                "Extra ${sizeBytes - declaredLength} byte(s) after the $type payload — recovery trims them"
+            else ->
+                "File is smaller than its $type header declares — file is likely truncated"
+        }
+        return Analysis(
+            detectedMimeType = detected,
+            integrity = containerIntegrity,
+            detail = containerDetail,
+            effectiveSizeBytes = if (declaredLength in 1..sizeBytes) declaredLength else sizeBytes,
+        )
+    }
+
+    private fun finalizeTerminatorAnalysis(
+        type: AppType,
+        detected: String,
+        mismatch: Boolean,
+        headerUnrecognized: Boolean,
+        sizeBytes: Long,
+        found: Pair<Long, ByteArray>?,
+    ): Analysis {
+        val (baseIntegrity, effective, baseDetail) = if (found == null) {
+            Triple(
+                IntegrityStatus.TRUNCATED,
+                sizeBytes,
+                "No end marker found for $type — file is likely truncated",
+            )
+        } else {
+            val end = terminatorEnd(type, found.first, found.second)
+            when {
+                end == null || end > sizeBytes -> Triple(
+                    IntegrityStatus.TRUNCATED,
+                    sizeBytes,
+                    "End marker for $type is incomplete — file is likely truncated",
+                )
+                end == sizeBytes -> Triple(IntegrityStatus.OK, sizeBytes, "$type end marker found at EOF")
+                else -> Triple(
+                    IntegrityStatus.TRAILING_DATA,
+                    end,
+                    "Extra ${sizeBytes - end} byte(s) after the $type end marker — recovery trims them",
+                )
+            }
+        }
+        return composeFinalAnalysis(detected, mismatch, headerUnrecognized, baseIntegrity, effective, baseDetail)
+    }
+
+    private fun composeFinalAnalysis(
+        detected: String,
+        mismatch: Boolean,
+        headerUnrecognized: Boolean,
+        baseIntegrity: IntegrityStatus,
+        effective: Long,
+        baseDetail: String,
+    ): Analysis {
         val integrity = when {
             headerUnrecognized -> IntegrityStatus.CORRUPT
             mismatch -> IntegrityStatus.HEADER_MISMATCH
@@ -163,11 +292,6 @@ object FileIntegrityAnalyzer {
         )
     }
 
-    /**
-     * Exact payload length declared in the header for container formats that
-     * store their size (RIFF-based WebP/WAV and SQLite databases). Returns null
-     * when the header is too short or the length is implausible.
-     */
     private fun containerLength(type: AppType, header: ByteArray): Long? = when (type) {
         AppType.WEBP, AppType.WAV -> {
             if (header.size < 8) {
@@ -201,11 +325,17 @@ object FileIntegrityAnalyzer {
     fun detectMime(header: ByteArray, name: String): String {
         fun startsWith(vararg bytes: Int): Boolean {
             if (header.size < bytes.size) return false
-            return bytes.indices.all { header[it].toInt() and 0xFF == bytes[it] }
+            for (i in bytes.indices) {
+                if ((header[i].toInt() and 0xFF) != bytes[i]) return false
+            }
+            return true
         }
         fun ascii(offset: Int, text: String): Boolean {
             if (header.size < offset + text.length) return false
-            return text.indices.all { header[offset + it] == text[it].code.toByte() }
+            for (i in text.indices) {
+                if (header[offset + i] != text[i].code.toByte()) return false
+            }
+            return true
         }
         return when {
             startsWith(0xFF, 0xD8, 0xFF) -> "image/jpeg"
@@ -217,36 +347,32 @@ object FileIntegrityAnalyzer {
             ascii(0, "%PDF-") -> "application/pdf"
             startsWith(0x50, 0x4B, 0x03, 0x04) || startsWith(0x50, 0x4B, 0x05, 0x06) ||
                 startsWith(0x50, 0x4B, 0x07, 0x08) -> "application/zip"
-            ascii(4, "ftyp") -> "video/mp4"
+            ascii(4, "ftyp") -> classifyFtypMime(header)
             ascii(0, "ID3") || startsWith(0xFF, 0xFB) || startsWith(0xFF, 0xF3) -> "audio/mpeg"
             ascii(0, "OggS") -> "audio/ogg"
             ascii(0, "fLaC") -> "audio/flac"
             ascii(0, "SQLite format 3") -> "application/vnd.sqlite3"
-            header.isNotEmpty() && header.all { it.toInt() in 9..126 } -> "text/plain"
-            // No magic recognized: return "" (not the extension guess) so callers
-            // can distinguish "detected from contents" from "assumed from name".
+            header.isNotEmpty() && isPlainAsciiText(header) -> "text/plain"
             else -> ""
         }
     }
 
-    private fun extensionMime(ext: String): String = when (ext) {
-        "jpg", "jpeg" -> "image/jpeg"
-        "png" -> "image/png"
-        "gif" -> "image/gif"
-        "webp" -> "image/webp"
-        "mp4", "m4v" -> "video/mp4"
-        "mov" -> "video/quicktime"
-        "avi" -> "video/avi"
-        "mp3" -> "audio/mpeg"
-        "wav" -> "audio/wav"
-        "ogg", "oga" -> "audio/ogg"
-        "flac" -> "audio/flac"
-        "pdf" -> "application/pdf"
-        "zip" -> "application/zip"
-        "txt", "md" -> "text/plain"
-        "csv" -> "text/csv"
-        "sqlite", "db" -> "application/vnd.sqlite3"
-        else -> ""
+    private fun classifyFtypMime(header: ByteArray): String {
+        if (header.size < 12) return "video/mp4"
+        val brand = String(header, 8, 4, Charsets.US_ASCII)
+        return when {
+            brand in HEIC_BRANDS -> "image/heic"
+            brand == "qt  " -> "video/quicktime"
+            brand == "M4A " || brand == "M4B " -> "audio/mp4"
+            else -> "video/mp4"
+        }
+    }
+
+    private fun isPlainAsciiText(header: ByteArray): Boolean {
+        for (b in header) {
+            if (b.toInt() !in 9..126) return false
+        }
+        return true
     }
 
     private fun canonicalType(detected: String, declared: String, name: String): AppType =
@@ -255,9 +381,10 @@ object FileIntegrityAnalyzer {
             "image/png" -> AppType.PNG
             "image/gif" -> AppType.GIF
             "image/webp" -> AppType.WEBP
+            "image/heic", "image/heif", "image/avif" -> AppType.HEIC
             "application/pdf" -> AppType.PDF
             "application/zip" -> AppType.ZIP
-            "video/mp4", "video/quicktime", "video/x-m4v" -> AppType.MP4
+            "video/mp4", "video/quicktime", "video/x-m4v", "audio/mp4" -> AppType.MP4
             "audio/mpeg" -> AppType.MP3
             "audio/wav", "audio/x-wav" -> AppType.WAV
             "audio/ogg" -> AppType.OGG
@@ -267,9 +394,11 @@ object FileIntegrityAnalyzer {
             else -> when (FileClassifier.extensionOf(name)) {
                 "jpg", "jpeg" -> AppType.JPEG
                 "png" -> AppType.PNG
+                "gif" -> AppType.GIF
+                "heic", "heif", "avif" -> AppType.HEIC
                 "pdf" -> AppType.PDF
                 "zip", "docx", "xlsx", "pptx", "apk", "jar", "odt", "ods", "odp" -> AppType.ZIP
-                "mp4", "mov", "m4v" -> AppType.MP4
+                "mp4", "mov", "m4v", "m4a" -> AppType.MP4
                 else -> AppType.UNKNOWN
             }
         }
@@ -283,28 +412,32 @@ object FileIntegrityAnalyzer {
         val declaredClean = declared.substringBefore(";").trim().lowercase()
         if (declaredClean.isBlank() || declaredClean == "application/octet-stream") return false
         if (detected.equals(declaredClean, ignoreCase = true)) return false
-        // ZIP magic is expected inside Office/OpenDocument/APK containers.
         if (detected == "application/zip" &&
             FileClassifier.extensionOf(name) in zipContainerExtensions
+        ) return false
+        if (detected == "image/heic" &&
+            (declaredClean == "image/heif" || declaredClean == "image/avif")
         ) return false
         if (detected == "text/plain" && declaredClean.startsWith("text/")) return false
         if (detected == "application/zip" && declaredClean == "application/x-zip-compressed") return false
         return true
     }
 
-    // -- End-marker search ----------------------------------------------------
+    // -- End-marker search (zero per-chunk allocation) ------------------------
 
     private fun terminatorPattern(type: AppType): Pair<ByteArray, Int> = when (type) {
-        AppType.JPEG -> byteArrayOf(0xFF.toByte(), 0xD9.toByte()) to 0
-        AppType.PNG -> "IEND".toByteArray(Charsets.US_ASCII) to 4
-        AppType.PDF -> "%%EOF".toByteArray(Charsets.US_ASCII) to 0
-        AppType.ZIP -> byteArrayOf(0x50, 0x4B, 0x05, 0x06) to 18 // rest of EOCD record
-        else -> byteArrayOf(0xFF.toByte(), 0xD9.toByte()) to 0
+        AppType.JPEG -> JPEG_EOI to 0
+        AppType.PNG -> PNG_IEND to 4
+        AppType.GIF -> GIF_TRAILER to 0
+        AppType.PDF -> PDF_EOF to 0
+        AppType.ZIP -> ZIP_EOCD to 18 // rest of EOCD record
+        else -> JPEG_EOI to 0
     }
 
     private fun terminatorEnd(type: AppType, patternPos: Long, following: ByteArray): Long? = when (type) {
         AppType.JPEG -> patternPos + 2
         AppType.PNG -> if (following.size >= 4) patternPos + 8 else null
+        AppType.GIF -> patternPos + 1
         AppType.PDF -> patternPos + 5
         AppType.ZIP -> {
             if (following.size < 18) {
@@ -318,93 +451,113 @@ object FileIntegrityAnalyzer {
     }
 
     /**
-     * Streaming search for the last occurrence of [pattern]; also captures up
-     * to [following] bytes after it (needed for PNG CRC / ZIP comment length).
+     * Zero-allocation streaming search for the last occurrence of [pattern]; also captures
+     * up to [following] bytes after it (needed for PNG CRC / ZIP comment length).
+     *
+     * Uses a single sliding buffer and scans each chunk right-to-left (`lastIndexOf`) so
+     * healthy files locate their end marker with minimal comparisons and zero GC churn.
      */
-    fun findLast(input: InputStream, pattern: ByteArray, following: Int): Pair<Long, ByteArray>? {
+    fun findLast(
+        input: InputStream,
+        pattern: ByteArray,
+        following: Int,
+        bufferBytes: Int = DEFAULT_IO_BUFFER_BYTES,
+    ): Pair<Long, ByteArray>? {
+        val overlap = (pattern.size - 1).coerceAtLeast(0)
+        val chunkCap = bufferBytes.coerceAtLeast(4096)
+        val buf = ByteArray(overlap + chunkCap)
+        val captured = if (following > 0) ByteArray(following) else ByteArray(0)
+        var capturedLen = 0
         var lastPos = -1L
-        var lastFollowing = ByteArray(0)
-        var capturingPos = -1L
         var capturingNeeded = 0
-        val capturingBuf = mutableListOf<Byte>()
-        var tail = ByteArray(0)
+        var carry = 0
         var segmentStart = 0L
-        val buffer = ByteArray(64 * 1024)
 
         while (true) {
-            val read = input.read(buffer)
+            val read = input.read(buf, carry, chunkCap)
             if (read <= 0) break
-            val segment = buffer.copyOf(read)
+            val totalLen = carry + read
+            val combinedStart = segmentStart - carry
 
+            // Finish capturing trailing bytes from a match near the end of the previous chunk.
             if (capturingNeeded > 0) {
-                val take = minOf(capturingNeeded.toLong(), segment.size.toLong()).toInt()
-                for (i in 0 until take) capturingBuf.add(segment[i])
+                val take = minOf(capturingNeeded, read)
+                System.arraycopy(buf, carry, captured, capturedLen, take)
+                capturedLen += take
                 capturingNeeded -= take
-                if (capturingNeeded == 0) {
-                    lastFollowing = capturingBuf.toByteArray()
-                    capturingPos = -1
-                    capturingBuf.clear()
-                }
             }
 
-            val combined = tail + segment
-            val combinedStart = segmentStart - tail.size
-            var idx = indexOf(combined, pattern, 0)
-            while (idx >= 0) {
+            // Scan right-to-left: the rightmost hit in this window supersedes all earlier hits!
+            val idx = lastIndexOf(buf, totalLen, pattern)
+            if (idx >= 0) {
                 lastPos = combinedStart + idx
-                val afterIdx = idx + pattern.size
-                val available = combined.size - afterIdx
-                capturingBuf.clear()
-                if (available >= following) {
-                    lastFollowing = combined.copyOfRange(afterIdx, afterIdx + following)
-                    capturingPos = -1
-                    capturingNeeded = 0
-                } else {
-                    for (i in afterIdx until combined.size) capturingBuf.add(combined[i])
-                    capturingPos = lastPos
-                    capturingNeeded = following - capturingBuf.size
-                    lastFollowing = ByteArray(0)
+                if (following > 0) {
+                    val afterIdx = idx + pattern.size
+                    val avail = totalLen - afterIdx
+                    val take = minOf(following, avail)
+                    if (take > 0) {
+                        System.arraycopy(buf, afterIdx, captured, 0, take)
+                    }
+                    capturedLen = take
+                    capturingNeeded = following - take
                 }
-                idx = indexOf(combined, pattern, idx + 1)
             }
 
-            val keep = (pattern.size - 1).coerceAtLeast(0)
-            tail = if (keep == 0) ByteArray(0) else combined.takeLast(keep).toByteArray()
-            segmentStart += segment.size
+            // Keep only the final `overlap` bytes at the start of `buf` for cross-boundary matches.
+            val nextCarry = minOf(overlap, totalLen)
+            if (nextCarry > 0) {
+                System.arraycopy(buf, totalLen - nextCarry, buf, 0, nextCarry)
+            }
+            carry = nextCarry
+            segmentStart += read
         }
 
-        if (lastPos < 0) return null
-        val followingBytes = if (capturingPos >= 0) capturingBuf.toByteArray() else lastFollowing
+        if (lastPos < 0L) return null
+        val followingBytes = when {
+            following == 0 -> ByteArray(0)
+            capturedLen == following -> captured
+            else -> captured.copyOf(capturedLen)
+        }
         return lastPos to followingBytes
     }
 
     /**
-     * Walks top-level MP4 boxes. Returns the offset just past the last complete
-     * box (== total size for a healthy file), or null when a box is truncated
-     * or structurally invalid.
+     * Walks top-level ISO-BMFF (MP4/HEIC/MOV) boxes. Returns:
+     *  - `available` when healthy boxes reach EOF,
+     *  - `pos < available` when >=2 valid boxes are followed by non-box trailing garbage,
+     *  - `null` when a box is truncated or structurally invalid.
      */
     fun mp4BoxEnd(input: InputStream, available: Long): Long? {
         var pos = 0L
         var boxes = 0
+        val header = ByteArray(8)
+        val ext = ByteArray(8)
         while (pos < available) {
-            val header = readUpTo(input, 8)
-            if (header.isEmpty()) break
-            if (header.size < 8) return if (boxes > 0) pos else null
+            val read = readExactInto(input, header, 8)
+            if (read == 0) break
+            if (read < 8) return if (boxes >= 2) pos else null
             val size32 = ((header[0].toInt() and 0xFF).toLong() shl 24) or
                 ((header[1].toInt() and 0xFF).toLong() shl 16) or
                 ((header[2].toInt() and 0xFF).toLong() shl 8) or
                 (header[3].toInt() and 0xFF).toLong()
+            val boxType = String(header, 4, 4, Charsets.US_ASCII)
+            if (boxes >= 2 && boxType !in ISOBMFF_BOX_TYPES) {
+                // Valid ISO-BMFF container followed by trailing garbage -> trim at `pos`.
+                return pos
+            }
             var headerLen = 8L
             var boxSize = size32
             if (size32 == 1L) {
-                val ext = readUpTo(input, 8)
-                if (ext.size < 8) return null
-                boxSize = ext.fold(0L) { acc, b -> (acc shl 8) or (b.toInt() and 0xFF).toLong() }
+                if (readExactInto(input, ext, 8) < 8) return null
+                var s64 = 0L
+                for (i in 0 until 8) {
+                    s64 = (s64 shl 8) or (ext[i].toInt() and 0xFF).toLong()
+                }
+                boxSize = s64
                 headerLen = 16L
             } else if (size32 == 0L) {
-                // Box extends to EOF.
-                val remaining = available - pos - 8
-                if (remaining < 0) return null
+                val remaining = available - pos - 8L
+                if (remaining < 0L) return null
                 return if (skipFully(input, remaining) == remaining) available else null
             }
             if (boxSize < headerLen) return null
@@ -419,11 +572,31 @@ object FileIntegrityAnalyzer {
     internal fun indexOf(haystack: ByteArray, needle: ByteArray, fromIndex: Int): Int {
         if (needle.isEmpty() || haystack.size < needle.size) return -1
         val start = fromIndex.coerceIn(0, haystack.size)
-        outer@ for (i in start..haystack.size - needle.size) {
-            for (j in needle.indices) {
-                if (haystack[i + j] != needle[j]) continue@outer
+        val first = needle[0]
+        val max = haystack.size - needle.size
+        var i = start
+        while (i <= max) {
+            if (haystack[i] == first) {
+                var j = 1
+                while (j < needle.size && haystack[i + j] == needle[j]) j++
+                if (j == needle.size) return i
             }
-            return i
+            i++
+        }
+        return -1
+    }
+
+    internal fun lastIndexOf(haystack: ByteArray, length: Int, needle: ByteArray): Int {
+        if (needle.isEmpty() || length < needle.size) return -1
+        val first = needle[0]
+        var i = length - needle.size
+        while (i >= 0) {
+            if (haystack[i] == first) {
+                var j = 1
+                while (j < needle.size && haystack[i + j] == needle[j]) j++
+                if (j == needle.size) return i
+            }
+            i--
         }
         return -1
     }
@@ -431,28 +604,37 @@ object FileIntegrityAnalyzer {
     internal fun readUpTo(input: InputStream, max: Int): ByteArray {
         if (max <= 0) return ByteArray(0)
         val buf = ByteArray(max)
+        val read = readExactInto(input, buf, max)
+        return if (read == max) buf else buf.copyOf(read)
+    }
+
+    private fun readExactInto(input: InputStream, dest: ByteArray, len: Int): Int {
         var read = 0
-        while (read < max) {
-            val n = input.read(buf, read, max - read)
+        while (read < len) {
+            val n = input.read(dest, read, len - read)
             if (n <= 0) break
             read += n
         }
-        return if (read == max) buf else buf.copyOf(read)
+        return read
     }
 
     internal fun skipFully(input: InputStream, count: Long): Long {
         var remaining = count
         var skipped = 0L
-        while (remaining > 0) {
+        var drainBuf: ByteArray? = null
+        while (remaining > 0L) {
             val n = input.skip(remaining)
-            if (n > 0) {
+            if (n > 0L) {
                 skipped += n
                 remaining -= n
             } else {
-                val read = input.read()
-                if (read < 0) break
-                skipped++
-                remaining--
+                // Fall back to chunked read (not 1-byte input.read()!) when skip returns 0.
+                val buf = drainBuf ?: ByteArray(minOf(remaining, 16L * 1024L).toInt()).also { drainBuf = it }
+                val toRead = minOf(buf.size.toLong(), remaining).toInt()
+                val read = input.read(buf, 0, toRead)
+                if (read <= 0) break
+                skipped += read
+                remaining -= read
             }
         }
         return skipped

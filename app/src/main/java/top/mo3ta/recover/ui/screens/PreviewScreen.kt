@@ -82,6 +82,7 @@ import top.mo3ta.recover.data.model.FileSource
 import top.mo3ta.recover.data.model.FileStatus
 import top.mo3ta.recover.data.model.IntegrityStatus
 import top.mo3ta.recover.data.model.ScannedFile
+import top.mo3ta.recover.data.perf.PerformanceProfile
 import top.mo3ta.recover.data.recovery.CarvedPreviewCache
 import top.mo3ta.recover.ui.RecoveryUiState
 import top.mo3ta.recover.ui.RecoveryViewModel
@@ -121,7 +122,7 @@ fun PreviewScreen(
         exifRows = if (current != null && current.kind == FileKind.IMAGE) {
             withContext(Dispatchers.IO) {
                 if (current.source == FileSource.CARVED_IMAGE) {
-                    val cached = CarvedPreviewCache.extract(context, current)
+                    val cached = CarvedPreviewCache.extract(context, current, profile = viewModel.performanceProfile)
                     if (cached != null) readExifFromFile(cached) else emptyList()
                 } else {
                     readExif(context, current.uriString)
@@ -265,12 +266,21 @@ fun PreviewScreen(
                 contentAlignment = Alignment.Center,
             ) {
                 when {
-                    current.source == FileSource.CARVED_IMAGE -> CarvedMediaPreview(current)
+                    current.source == FileSource.CARVED_IMAGE -> CarvedMediaPreview(current, viewModel.performanceProfile)
                     current.kind == FileKind.IMAGE -> {
                         var failed by remember(current.dedupKey) { mutableStateOf(false) }
                         if (!failed) {
+                            val profile = viewModel.performanceProfile
+                            val request = remember(current.uriString, profile.previewMaxPx) {
+                                boundedImageRequest(
+                                    context = context,
+                                    data = Uri.parse(current.uriString),
+                                    maxPx = profile.previewMaxPx,
+                                    allowRgb565 = false,
+                                )
+                            }
                             AsyncImage(
-                                model = Uri.parse(current.uriString),
+                                model = request,
                                 contentDescription = current.name,
                                 contentScale = ContentScale.Fit,
                                 onError = { failed = true },
@@ -621,22 +631,32 @@ private fun DetailRow(label: String, value: String) {
 }
 
 @Composable
-private fun CarvedMediaPreview(file: ScannedFile) {
+private fun CarvedMediaPreview(file: ScannedFile, profile: PerformanceProfile) {
     val context = LocalContext.current
     var cached by remember(file.dedupKey) { mutableStateOf<File?>(null) }
     var failed by remember(file.dedupKey) { mutableStateOf(false) }
     LaunchedEffect(file.dedupKey) {
-        cached = CarvedPreviewCache.extract(context, file)
+        cached = CarvedPreviewCache.extract(context, file, profile = profile)
     }
     val fileRef = cached
     when {
-        fileRef != null && file.kind == FileKind.IMAGE && !failed -> AsyncImage(
-            model = fileRef,
-            contentDescription = file.name,
-            contentScale = ContentScale.Fit,
-            onError = { failed = true },
-            modifier = Modifier.fillMaxSize(),
-        )
+        fileRef != null && file.kind == FileKind.IMAGE && !failed -> {
+            val request = remember(fileRef, profile.previewMaxPx) {
+                boundedImageRequest(
+                    context = context,
+                    data = fileRef,
+                    maxPx = profile.previewMaxPx,
+                    allowRgb565 = false,
+                )
+            }
+            AsyncImage(
+                model = request,
+                contentDescription = file.name,
+                contentScale = ContentScale.Fit,
+                onError = { failed = true },
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
         fileRef != null && file.kind == FileKind.VIDEO -> VideoPreview(
             uriString = Uri.fromFile(fileRef).toString(),
         )
