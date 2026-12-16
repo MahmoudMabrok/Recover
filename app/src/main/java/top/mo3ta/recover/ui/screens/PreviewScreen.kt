@@ -52,6 +52,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import top.mo3ta.recover.data.model.FileKind
 import top.mo3ta.recover.data.model.ScannedFile
+import top.mo3ta.recover.data.perf.PerformanceProfile
 import top.mo3ta.recover.data.recovery.CarvedPreviewCache
 import top.mo3ta.recover.ui.RecoveryViewModel
 import java.io.File
@@ -114,13 +115,24 @@ fun PreviewScreen(
                 contentAlignment = Alignment.Center,
             ) {
                 when {
-                    current.source.name == "CARVED_IMAGE" -> CarvedMediaPreview(current)
-                    current.kind == FileKind.IMAGE -> AsyncImage(
-                        model = Uri.parse(current.uriString),
-                        contentDescription = current.name,
-                        contentScale = ContentScale.Fit,
-                        modifier = Modifier.fillMaxSize(),
-                    )
+                    current.source.name == "CARVED_IMAGE" -> CarvedMediaPreview(current, viewModel.performanceProfile)
+                    current.kind == FileKind.IMAGE -> {
+                        val profile = viewModel.performanceProfile
+                        val request = remember(current.uriString, profile.previewMaxPx) {
+                            boundedImageRequest(
+                                context = context,
+                                data = Uri.parse(current.uriString),
+                                maxPx = profile.previewMaxPx,
+                                allowRgb565 = false,
+                            )
+                        }
+                        AsyncImage(
+                            model = request,
+                            contentDescription = current.name,
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    }
                     current.kind == FileKind.VIDEO -> VideoPreview(uriString = current.uriString)
                     else -> Icon(
                         kindIcon(current.kind),
@@ -280,22 +292,32 @@ private fun DetailRow(label: String, value: String) {
 }
 
 @Composable
-private fun CarvedMediaPreview(file: ScannedFile) {
+private fun CarvedMediaPreview(file: ScannedFile, profile: PerformanceProfile) {
     val context = LocalContext.current
     var cached by remember(file.dedupKey) { mutableStateOf<File?>(null) }
     var failed by remember(file.dedupKey) { mutableStateOf(false) }
     LaunchedEffect(file.dedupKey) {
-        cached = CarvedPreviewCache.extract(context, file)
+        cached = CarvedPreviewCache.extract(context, file, profile = profile)
     }
     val fileRef = cached
     when {
-        fileRef != null && file.kind == FileKind.IMAGE && !failed -> AsyncImage(
-            model = fileRef,
-            contentDescription = file.name,
-            contentScale = ContentScale.Fit,
-            onError = { failed = true },
-            modifier = Modifier.fillMaxSize(),
-        )
+        fileRef != null && file.kind == FileKind.IMAGE && !failed -> {
+            val request = remember(fileRef, profile.previewMaxPx) {
+                boundedImageRequest(
+                    context = context,
+                    data = fileRef,
+                    maxPx = profile.previewMaxPx,
+                    allowRgb565 = false,
+                )
+            }
+            AsyncImage(
+                model = request,
+                contentDescription = file.name,
+                contentScale = ContentScale.Fit,
+                onError = { failed = true },
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
         fileRef != null && file.kind == FileKind.VIDEO -> VideoPreview(
             uriString = Uri.fromFile(fileRef).toString(),
         )

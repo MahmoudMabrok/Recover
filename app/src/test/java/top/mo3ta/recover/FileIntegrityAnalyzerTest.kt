@@ -155,5 +155,68 @@ class FileIntegrityAnalyzerTest {
         assertEquals("image/jpeg", FileIntegrityAnalyzer.detectMime(jpegHeader, "photo.png"))
         val mp4Header = byteArrayOf(0, 0, 0, 24) + "ftypisom".toByteArray(Charsets.US_ASCII)
         assertEquals("video/mp4", FileIntegrityAnalyzer.detectMime(mp4Header, "movie.bin"))
+        val heicHeader = byteArrayOf(0, 0, 0, 24) + "ftypheic".toByteArray(Charsets.US_ASCII)
+        assertEquals("image/heic", FileIntegrityAnalyzer.detectMime(heicHeader, "photo.heic"))
+    }
+
+    @Test
+    fun fastTailAnalysis_resolvesHealthyAndTrailingWithoutFullStream() {
+        val core = jpegBytes()
+        val healthy = ByteArray(100 * 1024) { 0x42 }
+        byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte()).copyInto(healthy, 0)
+        byteArrayOf(0xFF.toByte(), 0xD9.toByte()).copyInto(healthy, healthy.size - 2)
+
+        val tailStart = healthy.size - 8192
+        val tail = healthy.copyOfRange(tailStart, healthy.size)
+        val fastOk = FileIntegrityAnalyzer.tryFastTailAnalysis(
+            header = healthy.copyOf(64),
+            tailOffset = tailStart.toLong(),
+            tail = tail,
+            name = "big.jpg",
+            declaredMime = "image/jpeg",
+            sizeBytes = healthy.size.toLong(),
+        )
+        assertEquals(IntegrityStatus.OK, fastOk?.integrity)
+        assertEquals(healthy.size.toLong(), fastOk?.effectiveSizeBytes)
+
+        val withGarbage = core + "JUNK!".toByteArray()
+        val fastTrailing = FileIntegrityAnalyzer.tryFastTailAnalysis(
+            header = withGarbage.copyOf(minOf(64, withGarbage.size)),
+            tailOffset = 0L,
+            tail = withGarbage,
+            name = "a.jpg",
+            declaredMime = "image/jpeg",
+            sizeBytes = withGarbage.size.toLong(),
+        )
+        assertEquals(IntegrityStatus.TRAILING_DATA, fastTrailing?.integrity)
+        assertEquals(core.size.toLong(), fastTrailing?.effectiveSizeBytes)
+    }
+
+    @Test
+    fun findLast_handlesPatternAndFollowingAcrossChunkBoundary() {
+        // Use smallest 4096-byte sliding chunk and split "IEND" + 4-byte CRC across the boundary.
+        val prefix = ByteArray(4094) { 0x11 }
+        val iend = "IEND".toByteArray(Charsets.US_ASCII)
+        val crc = byteArrayOf(0xDE.toByte(), 0xAD.toByte(), 0xBE.toByte(), 0xEF.toByte())
+        val stream = ByteArrayInputStream(prefix + iend + crc)
+
+        val found = FileIntegrityAnalyzer.findLast(stream, iend, following = 4, bufferBytes = 4096)
+        assertEquals(4094L, found?.first)
+        assertTrue(crc.contentEquals(found?.second))
+    }
+
+    @Test
+    fun mp4_trailingGarbageIsDetectedAndTrimmed() {
+        fun box(type: String, payload: ByteArray): ByteArray {
+            val size = payload.size + 8
+            return byteArrayOf(
+                (size ushr 24).toByte(), (size ushr 16).toByte(), (size ushr 8).toByte(), size.toByte(),
+            ) + type.toByteArray(Charsets.US_ASCII) + payload
+        }
+        val clean = box("ftyp", "isom0000".toByteArray()) + box("mdat", byteArrayOf(1, 2, 3, 4))
+        val withGarbage = clean + "TRAILING_JUNK_BYTES".toByteArray()
+        val result = analyze(withGarbage, "clip.mp4", "video/mp4")
+        assertEquals(IntegrityStatus.TRAILING_DATA, result.integrity)
+        assertEquals(clean.size.toLong(), result.effectiveSizeBytes)
     }
 }

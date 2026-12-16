@@ -7,10 +7,12 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -21,6 +23,7 @@ import top.mo3ta.recover.data.model.FileStatus
 import top.mo3ta.recover.data.model.RecoveryRecord
 import top.mo3ta.recover.data.model.ScanProgress
 import top.mo3ta.recover.data.model.ScannedFile
+import top.mo3ta.recover.data.perf.PerformanceProfile
 import top.mo3ta.recover.data.permission.PermissionHelper
 import top.mo3ta.recover.data.recovery.RecoveryProgress
 
@@ -61,28 +64,43 @@ class RecoveryViewModel(
     private val scannedDao = app.database.scannedFileDao()
     private val historyDao = app.database.recoveryHistoryDao()
 
+    val performanceProfile: PerformanceProfile = app.performanceProfile
+
     val files: StateFlow<List<ScannedFile>> = scannedDao.observeAll()
         .map { entities -> entities.map { it.toDomain() } }
+        .flowOn(Dispatchers.Default)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     val history: StateFlow<List<RecoveryRecord>> = historyDao.observeAll()
         .map { entities -> entities.map { it.toDomain() } }
+        .flowOn(Dispatchers.Default)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     /**
-     * Keys of files whose SHA-256 matches at least one other file. Empty when
-     * hashing is disabled (no hashes recorded).
+     * Keys of files whose SHA-256 matches at least one other file. Computed off the
+     * main thread so large libraries never stutter UI frames.
      */
     val duplicateKeys: StateFlow<Set<String>> = files
         .map { list ->
-            list.filter { !it.sha256.isNullOrBlank() }
-                .groupBy { it.sha256!!.lowercase() }
-                .filterValues { it.size > 1 }
-                .values
-                .flatten()
-                .map { it.dedupKey }
-                .toSet()
+            val counts = HashMap<String, Int>()
+            for (item in list) {
+                val h = item.sha256
+                if (!h.isNullOrBlank()) {
+                    val norm = h.lowercase()
+                    counts[norm] = (counts[norm] ?: 0) + 1
+                }
+            }
+            if (counts.isEmpty()) return@map emptySet()
+            val dupes = HashSet<String>()
+            for (item in list) {
+                val h = item.sha256
+                if (!h.isNullOrBlank() && (counts[h.lowercase()] ?: 0) > 1) {
+                    dupes += item.dedupKey
+                }
+            }
+            dupes
         }
+        .flowOn(Dispatchers.Default)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptySet())
 
     private val _hasAccess = MutableStateFlow(false)

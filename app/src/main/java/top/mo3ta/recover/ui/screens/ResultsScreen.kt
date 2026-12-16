@@ -48,18 +48,24 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import top.mo3ta.recover.data.model.FileKind
 import top.mo3ta.recover.data.model.FileStatus
 import top.mo3ta.recover.data.model.ScannedFile
+import top.mo3ta.recover.data.perf.PerformanceProfile
 import top.mo3ta.recover.ui.RecoveryUiState
 import top.mo3ta.recover.ui.RecoveryViewModel
 
@@ -99,39 +105,56 @@ fun ResultsScreen(
     val duplicateKeys by viewModel.duplicateKeys.collectAsState()
 
     var query by remember { mutableStateOf("") }
+    var debouncedQuery by remember { mutableStateOf("") }
     var filter by remember { mutableStateOf(ResultFilter.ALL) }
     var sort by remember { mutableStateOf(SortOrder.DATE_DESC) }
     var sortMenuOpen by remember { mutableStateOf(false) }
 
-    val visible = remember(files, query, filter, sort, duplicateKeys) {
-        val comparator: Comparator<ScannedFile> = when (sort) {
-            SortOrder.DATE_DESC -> compareByDescending { it.dateModifiedSec }
-            SortOrder.DATE_ASC -> compareBy { it.dateModifiedSec }
-            SortOrder.SIZE_DESC -> compareByDescending { it.sizeBytes }
-            SortOrder.SIZE_ASC -> compareBy { it.sizeBytes }
-            SortOrder.NAME -> compareBy { it.name.lowercase() }
+    LaunchedEffect(query) {
+        if (query.isEmpty()) {
+            debouncedQuery = ""
+        } else {
+            delay(150)
+            debouncedQuery = query
         }
-        files.asSequence()
-            .filter { file ->
-                val matchesQuery = query.isBlank() ||
-                    file.name.contains(query, ignoreCase = true) ||
-                    file.folder.contains(query, ignoreCase = true)
-                val matchesFilter = when (filter) {
-                    ResultFilter.ALL -> true
-                    ResultFilter.PHOTOS -> file.kind == FileKind.IMAGE
-                    ResultFilter.VIDEOS -> file.kind == FileKind.VIDEO
-                    ResultFilter.DOCUMENTS -> file.kind == FileKind.DOCUMENT
-                    ResultFilter.AUDIO -> file.kind == FileKind.AUDIO
-                    ResultFilter.TRASH -> file.status == FileStatus.TRASHED
-                    ResultFilter.ORPHANED ->
-                        file.status == FileStatus.ORPHANED || file.status == FileStatus.HIDDEN
-                    ResultFilter.CARVED -> file.source.name == "CARVED_IMAGE"
-                    ResultFilter.DUPLICATES -> file.dedupKey in duplicateKeys
-                }
-                matchesQuery && matchesFilter
+    }
+
+    val visible by produceState(
+        initialValue = emptyList<ScannedFile>(),
+        key1 = files,
+        key2 = debouncedQuery,
+        key3 = Triple(filter, sort, duplicateKeys),
+    ) {
+        value = withContext(Dispatchers.Default) {
+            val comparator: Comparator<ScannedFile> = when (sort) {
+                SortOrder.DATE_DESC -> compareByDescending { it.dateModifiedSec }
+                SortOrder.DATE_ASC -> compareBy { it.dateModifiedSec }
+                SortOrder.SIZE_DESC -> compareByDescending { it.sizeBytes }
+                SortOrder.SIZE_ASC -> compareBy { it.sizeBytes }
+                SortOrder.NAME -> compareBy { it.name.lowercase() }
             }
-            .sortedWith(comparator)
-            .toList()
+            files.asSequence()
+                .filter { file ->
+                    val matchesQuery = debouncedQuery.isBlank() ||
+                        file.name.contains(debouncedQuery, ignoreCase = true) ||
+                        file.folder.contains(debouncedQuery, ignoreCase = true)
+                    val matchesFilter = when (filter) {
+                        ResultFilter.ALL -> true
+                        ResultFilter.PHOTOS -> file.kind == FileKind.IMAGE
+                        ResultFilter.VIDEOS -> file.kind == FileKind.VIDEO
+                        ResultFilter.DOCUMENTS -> file.kind == FileKind.DOCUMENT
+                        ResultFilter.AUDIO -> file.kind == FileKind.AUDIO
+                        ResultFilter.TRASH -> file.status == FileStatus.TRASHED
+                        ResultFilter.ORPHANED ->
+                            file.status == FileStatus.ORPHANED || file.status == FileStatus.HIDDEN
+                        ResultFilter.CARVED -> file.source.name == "CARVED_IMAGE"
+                        ResultFilter.DUPLICATES -> file.dedupKey in duplicateKeys
+                    }
+                    matchesQuery && matchesFilter
+                }
+                .sortedWith(comparator)
+                .toList()
+        }
     }
 
     LaunchedEffect(recoveryState) {
@@ -302,11 +325,12 @@ fun ResultsScreen(
                     contentPadding = PaddingValues(bottom = 16.dp),
                     modifier = Modifier.fillMaxSize(),
                 ) {
-                    items(visible, key = { it.dedupKey }) { file ->
+                    items(visible, key = { it.dedupKey }, contentType = { it.kind }) { file ->
                         FileGridCard(
                             file = file,
                             selected = file.dedupKey in selection,
                             isDuplicate = file.dedupKey in duplicateKeys,
+                            profile = viewModel.performanceProfile,
                             onToggle = { viewModel.toggleSelection(file.dedupKey) },
                             onPreview = { onPreview(file) },
                         )
@@ -322,9 +346,11 @@ private fun FileGridCard(
     file: ScannedFile,
     selected: Boolean,
     isDuplicate: Boolean,
+    profile: PerformanceProfile,
     onToggle: () -> Unit,
     onPreview: () -> Unit,
 ) {
+    val context = LocalContext.current
     Card(
         modifier = Modifier
             .fillMaxWidth()
@@ -341,14 +367,25 @@ private fun FileGridCard(
                 when {
                     file.source.name == "CARVED_IMAGE" -> CarvedThumbnail(
                         file = file,
+                        profile = profile,
                         modifier = Modifier.fillMaxSize(),
                     )
-                    file.kind == FileKind.IMAGE -> AsyncImage(
-                        model = Uri.parse(file.uriString),
-                        contentDescription = file.name,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize(),
-                    )
+                    file.kind == FileKind.IMAGE -> {
+                        val request = remember(file.uriString, profile.thumbnailMaxPx) {
+                            boundedImageRequest(
+                                context = context,
+                                data = Uri.parse(file.uriString),
+                                maxPx = profile.thumbnailMaxPx,
+                                allowRgb565 = profile.useRgb565Thumbnails,
+                            )
+                        }
+                        AsyncImage(
+                            model = request,
+                            contentDescription = file.name,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    }
                     else -> Icon(
                         kindIcon(file.kind),
                         contentDescription = kindLabel(file.kind),

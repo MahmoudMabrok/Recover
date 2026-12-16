@@ -3,6 +3,7 @@ package top.mo3ta.recover.data.db
 import androidx.room.Dao
 import androidx.room.Database
 import androidx.room.Entity
+import androidx.room.Index
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.PrimaryKey
@@ -18,7 +19,14 @@ import top.mo3ta.recover.data.model.IntegrityStatus
 import top.mo3ta.recover.data.model.RecoveryRecord
 import top.mo3ta.recover.data.model.ScannedFile
 
-@Entity(tableName = "scanned_files")
+@Entity(
+    tableName = "scanned_files",
+    indices = [
+        Index(value = ["dateModifiedSec"]),
+        Index(value = ["status"]),
+        Index(value = ["lastScanRun"]),
+    ],
+)
 data class ScannedFileEntity(
     @PrimaryKey val dedupKey: String,
     val name: String,
@@ -39,6 +47,17 @@ data class ScannedFileEntity(
     val carveOffset: Long = 0,
     val carveLength: Long = 0,
     val lastScanRun: Int = 0,
+)
+
+/** Lightweight projection used to skip re-analyzing/re-hashing unchanged files on incremental rescan. */
+data class CachedFileMeta(
+    val dedupKey: String,
+    val kind: String,
+    val detectedMimeType: String,
+    val integrity: String,
+    val integrityDetail: String,
+    val effectiveSizeBytes: Long,
+    val sha256: String?,
 )
 
 @Entity(tableName = "recovery_history")
@@ -122,6 +141,12 @@ interface ScannedFileDao {
     @Query("SELECT * FROM scanned_files WHERE dedupKey = :key LIMIT 1")
     suspend fun byKey(key: String): ScannedFileEntity?
 
+    @Query(
+        "SELECT dedupKey, kind, detectedMimeType, integrity, integrityDetail, effectiveSizeBytes, sha256 " +
+            "FROM scanned_files WHERE lastScanRun >= 0",
+    )
+    suspend fun loadCachedMeta(): List<CachedFileMeta>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertAll(files: List<ScannedFileEntity>)
 
@@ -165,9 +190,17 @@ val MIGRATION_1_2 = object : Migration(1, 2) {
     }
 }
 
+val MIGRATION_2_3 = object : Migration(2, 3) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("CREATE INDEX IF NOT EXISTS index_scanned_files_dateModifiedSec ON scanned_files(dateModifiedSec)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS index_scanned_files_status ON scanned_files(status)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS index_scanned_files_lastScanRun ON scanned_files(lastScanRun)")
+    }
+}
+
 @Database(
     entities = [ScannedFileEntity::class, RecoveryRecordEntity::class],
-    version = 2,
+    version = 3,
     exportSchema = false,
 )
 abstract class Mo3taRecoverDatabase : RoomDatabase() {
