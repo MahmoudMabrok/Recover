@@ -69,6 +69,22 @@ class RecoveryViewModel(
         .map { entities -> entities.map { it.toDomain() } }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
+    /**
+     * Keys of files whose SHA-256 matches at least one other file. Empty when
+     * hashing is disabled (no hashes recorded).
+     */
+    val duplicateKeys: StateFlow<Set<String>> = files
+        .map { list ->
+            list.filter { !it.sha256.isNullOrBlank() }
+                .groupBy { it.sha256!!.lowercase() }
+                .filterValues { it.size > 1 }
+                .values
+                .flatten()
+                .map { it.dedupKey }
+                .toSet()
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptySet())
+
     private val _hasAccess = MutableStateFlow(false)
     val hasAccess: StateFlow<Boolean> = _hasAccess
 
@@ -194,6 +210,7 @@ class RecoveryViewModel(
                 _carveState.value = ScanUiState.Cancelled
                 throw e
             } catch (e: Exception) {
+                android.util.Log.e("Mo3taRecover", "Carving failed", e)
                 _carveState.value = ScanUiState.Failed(e.message ?: "Carving failed")
             }
         }
@@ -299,6 +316,12 @@ class RecoveryViewModel(
         }
     }
 
+    /** Recovers a single file (used by Preview) without relying on a stale selection snapshot. */
+    fun recoverSingle(file: ScannedFile) {
+        _selection.value = setOf(file.dedupKey)
+        startRecovery()
+    }
+
     fun cancelRecovery() {
         recoveryJob?.cancel()
     }
@@ -310,6 +333,8 @@ class RecoveryViewModel(
     fun clearScanData() {
         viewModelScope.launch {
             scannedDao.clearAll()
+            top.mo3ta.recover.data.recovery.CarvedPreviewCache
+                .clear(getApplication<Application>().applicationContext)
             _carveSource.value = null
             _carveState.value = ScanUiState.Idle
             clearSelection()

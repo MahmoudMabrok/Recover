@@ -25,10 +25,13 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Restore
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Sort
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
@@ -69,6 +72,15 @@ private enum class ResultFilter(val label: String) {
     TRASH("Trash"),
     ORPHANED("Not indexed"),
     CARVED("Carved"),
+    DUPLICATES("Duplicates"),
+}
+
+private enum class SortOrder(val label: String) {
+    DATE_DESC("Newest"),
+    DATE_ASC("Oldest"),
+    SIZE_DESC("Largest"),
+    SIZE_ASC("Smallest"),
+    NAME("Name A–Z"),
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -78,33 +90,48 @@ fun ResultsScreen(
     onBack: () -> Unit,
     onPreview: (ScannedFile) -> Unit,
     onPickDestination: () -> Unit,
+    onOpenRecoveryFolder: () -> Unit,
 ) {
     val files by viewModel.files.collectAsState()
     val selection by viewModel.selection.collectAsState()
     val settings by viewModel.settings.collectAsState()
     val recoveryState by viewModel.recoveryState.collectAsState()
+    val duplicateKeys by viewModel.duplicateKeys.collectAsState()
 
     var query by remember { mutableStateOf("") }
     var filter by remember { mutableStateOf(ResultFilter.ALL) }
+    var sort by remember { mutableStateOf(SortOrder.DATE_DESC) }
+    var sortMenuOpen by remember { mutableStateOf(false) }
 
-    val visible = remember(files, query, filter) {
-        files.filter { file ->
-            val matchesQuery = query.isBlank() ||
-                file.name.contains(query, ignoreCase = true) ||
-                file.folder.contains(query, ignoreCase = true)
-            val matchesFilter = when (filter) {
-                ResultFilter.ALL -> true
-                ResultFilter.PHOTOS -> file.kind == FileKind.IMAGE
-                ResultFilter.VIDEOS -> file.kind == FileKind.VIDEO
-                ResultFilter.DOCUMENTS -> file.kind == FileKind.DOCUMENT
-                ResultFilter.AUDIO -> file.kind == FileKind.AUDIO
-                ResultFilter.TRASH -> file.status == FileStatus.TRASHED
-                ResultFilter.ORPHANED ->
-                    file.status == FileStatus.ORPHANED || file.status == FileStatus.HIDDEN
-                ResultFilter.CARVED -> file.source.name == "CARVED_IMAGE"
-            }
-            matchesQuery && matchesFilter
+    val visible = remember(files, query, filter, sort, duplicateKeys) {
+        val comparator: Comparator<ScannedFile> = when (sort) {
+            SortOrder.DATE_DESC -> compareByDescending { it.dateModifiedSec }
+            SortOrder.DATE_ASC -> compareBy { it.dateModifiedSec }
+            SortOrder.SIZE_DESC -> compareByDescending { it.sizeBytes }
+            SortOrder.SIZE_ASC -> compareBy { it.sizeBytes }
+            SortOrder.NAME -> compareBy { it.name.lowercase() }
         }
+        files.asSequence()
+            .filter { file ->
+                val matchesQuery = query.isBlank() ||
+                    file.name.contains(query, ignoreCase = true) ||
+                    file.folder.contains(query, ignoreCase = true)
+                val matchesFilter = when (filter) {
+                    ResultFilter.ALL -> true
+                    ResultFilter.PHOTOS -> file.kind == FileKind.IMAGE
+                    ResultFilter.VIDEOS -> file.kind == FileKind.VIDEO
+                    ResultFilter.DOCUMENTS -> file.kind == FileKind.DOCUMENT
+                    ResultFilter.AUDIO -> file.kind == FileKind.AUDIO
+                    ResultFilter.TRASH -> file.status == FileStatus.TRASHED
+                    ResultFilter.ORPHANED ->
+                        file.status == FileStatus.ORPHANED || file.status == FileStatus.HIDDEN
+                    ResultFilter.CARVED -> file.source.name == "CARVED_IMAGE"
+                    ResultFilter.DUPLICATES -> file.dedupKey in duplicateKeys
+                }
+                matchesQuery && matchesFilter
+            }
+            .sortedWith(comparator)
+            .toList()
     }
 
     LaunchedEffect(recoveryState) {
@@ -154,6 +181,11 @@ fun ResultsScreen(
                     }
                 },
                 actions = {
+                    if (settings.destination != null) {
+                        IconButton(onClick = onOpenRecoveryFolder) {
+                            Icon(Icons.Filled.FolderOpen, contentDescription = "Open recovery folder")
+                        }
+                    }
                     if (selection.isNotEmpty()) {
                         TextButton(onClick = { viewModel.clearSelection() }) { Text("Clear") }
                     }
@@ -227,8 +259,31 @@ fun ResultsScreen(
                 TextButton(onClick = { viewModel.selectKeys(visible.map { it.dedupKey }) }) {
                     Text("Select visible (${visible.size})")
                 }
-                TextButton(onClick = { viewModel.selectTrashedAndOrphaned() }) {
-                    Text("Trash + unindexed")
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(onClick = { viewModel.selectTrashedAndOrphaned() }) {
+                        Text("Trash + unindexed")
+                    }
+                    Box {
+                        TextButton(onClick = { sortMenuOpen = true }) {
+                            Icon(Icons.Filled.Sort, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.size(4.dp))
+                            Text(sort.label, maxLines = 1)
+                        }
+                        DropdownMenu(
+                            expanded = sortMenuOpen,
+                            onDismissRequest = { sortMenuOpen = false },
+                        ) {
+                            SortOrder.entries.forEach { order ->
+                                DropdownMenuItem(
+                                    text = { Text(order.label) },
+                                    onClick = {
+                                        sort = order
+                                        sortMenuOpen = false
+                                    },
+                                )
+                            }
+                        }
+                    }
                 }
             }
 
@@ -251,6 +306,7 @@ fun ResultsScreen(
                         FileGridCard(
                             file = file,
                             selected = file.dedupKey in selection,
+                            isDuplicate = file.dedupKey in duplicateKeys,
                             onToggle = { viewModel.toggleSelection(file.dedupKey) },
                             onPreview = { onPreview(file) },
                         )
@@ -265,6 +321,7 @@ fun ResultsScreen(
 private fun FileGridCard(
     file: ScannedFile,
     selected: Boolean,
+    isDuplicate: Boolean,
     onToggle: () -> Unit,
     onPreview: () -> Unit,
 ) {
@@ -281,15 +338,18 @@ private fun FileGridCard(
                     .background(MaterialTheme.colorScheme.surfaceVariant),
                 contentAlignment = Alignment.Center,
             ) {
-                if (file.kind == FileKind.IMAGE && file.source.name != "CARVED_IMAGE") {
-                    AsyncImage(
+                when {
+                    file.source.name == "CARVED_IMAGE" -> CarvedThumbnail(
+                        file = file,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                    file.kind == FileKind.IMAGE -> AsyncImage(
                         model = Uri.parse(file.uriString),
                         contentDescription = file.name,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize(),
                     )
-                } else {
-                    Icon(
+                    else -> Icon(
                         kindIcon(file.kind),
                         contentDescription = kindLabel(file.kind),
                         tint = MaterialTheme.colorScheme.primary,
@@ -346,6 +406,14 @@ private fun FileGridCard(
                     )
                 }
                 StatusBadge(file.status)
+                if (isDuplicate) {
+                    Text(
+                        "Duplicate copy",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.tertiary,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
                 if (file.source.name == "CARVED_IMAGE") {
                     Text(
                         "Carved from disk image @ ${file.carveOffset}",

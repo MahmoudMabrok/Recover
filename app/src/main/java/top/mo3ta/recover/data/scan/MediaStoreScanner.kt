@@ -95,7 +95,15 @@ class MediaStoreScanner(private val context: Context) {
         }
     }
 
-    /** Non-media files (documents, downloads) via the Files collection. */
+    /**
+     * Non-media files (documents, downloads) via the Files collection.
+     *
+     * Note: on Android 13+ non-media files in shared storage are only visible to
+     * apps holding `MANAGE_EXTERNAL_STORAGE`; media/visual permissions do not
+     * cover PDFs in Download. This query therefore returns what the platform
+     * exposes and is complemented by SAF folder scanning (the Download
+     * quick-pick) for full document coverage.
+     */
     private fun queryDocuments(onFile: (ScannedFile) -> Unit) {
         val collection = MediaStore.Files.getContentUri("external")
         val projection = mutableListOf(
@@ -113,13 +121,24 @@ class MediaStoreScanner(private val context: Context) {
             projection += MediaStore.Files.FileColumns.IS_TRASHED
         }
 
-        val selection = "${MediaStore.Files.FileColumns.MEDIA_TYPE} = ?"
+        // MEDIA_TYPE_NONE covers most documents; some providers report a media
+        // type for documents, so also match common document MIME types.
+        val selection = buildString {
+            append("${MediaStore.Files.FileColumns.MEDIA_TYPE} = ?")
+            if (documentMimeTypes.isNotEmpty()) {
+                append(" OR ${MediaStore.Files.FileColumns.MIME_TYPE} IN (")
+                append(documentMimeTypes.joinToString(",") { "?" })
+                append(")")
+            }
+        }
+        val selectionArgs = (listOf(MediaStore.Files.FileColumns.MEDIA_TYPE_NONE.toString()) +
+            documentMimeTypes).toTypedArray()
         val cursor = try {
             context.contentResolver.query(
                 collection,
                 projection.toTypedArray(),
                 selection,
-                arrayOf(MediaStore.Files.FileColumns.MEDIA_TYPE_NONE.toString()),
+                selectionArgs,
                 "${MediaStore.Files.FileColumns.DATE_MODIFIED} DESC",
             )
         } catch (e: Exception) {
@@ -133,6 +152,9 @@ class MediaStoreScanner(private val context: Context) {
             val sizeCol = it.getColumnIndexOrThrow(MediaStore.Files.FileColumns.SIZE)
             val dateCol = it.getColumnIndexOrThrow(MediaStore.Files.FileColumns.DATE_MODIFIED)
             val bucketCol = it.getColumnIndex(MediaStore.Files.FileColumns.BUCKET_DISPLAY_NAME)
+            val relativeCol = if (Build.VERSION.SDK_INT >= 29) {
+                it.getColumnIndex(MediaStore.Files.FileColumns.RELATIVE_PATH)
+            } else -1
             val trashedCol = if (Build.VERSION.SDK_INT >= 30) {
                 it.getColumnIndex(MediaStore.MediaColumns.IS_TRASHED)
             } else -1
@@ -144,10 +166,10 @@ class MediaStoreScanner(private val context: Context) {
                 val mime = it.getString(mimeCol).orEmpty()
                 val modified = if (it.isNull(dateCol)) 0L else it.getLong(dateCol)
                 val trashed = trashedCol >= 0 && it.getInt(trashedCol) != 0
-                val folder = if (bucketCol >= 0 && !it.isNull(bucketCol)) {
-                    it.getString(bucketCol)
-                } else {
-                    ""
+                val folder = when {
+                    relativeCol >= 0 && !it.isNull(relativeCol) -> it.getString(relativeCol)
+                    bucketCol >= 0 && !it.isNull(bucketCol) -> it.getString(bucketCol)
+                    else -> ""
                 }.orEmpty()
                 val uri = ContentUris.withAppendedId(collection, it.getLong(idCol))
                 onFile(
@@ -166,5 +188,23 @@ class MediaStoreScanner(private val context: Context) {
                 )
             }
         }
+    }
+
+    private companion object {
+        /** Document MIME types worth querying even when MediaStore reports a media type. */
+        val documentMimeTypes = listOf(
+            "application/pdf",
+            "text/plain",
+            "text/csv",
+            "text/rtf",
+            "application/rtf",
+            "application/msword",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "application/vnd.ms-excel",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "application/vnd.ms-powerpoint",
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            "application/epub+zip",
+        )
     }
 }

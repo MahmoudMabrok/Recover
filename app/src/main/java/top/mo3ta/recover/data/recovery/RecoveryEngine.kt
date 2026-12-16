@@ -157,12 +157,17 @@ class RecoveryEngine(private val context: Context) {
             } else {
                 ""
             }
+            val verifyNote = if (isCarved) {
+                verifyCarvedCopy(file, target.uri)
+            } else {
+                verifyCopy(sourceHash = file.sha256, targetUri = target.uri)
+            }
             RecoveryRecord(
                 fileName = targetName,
                 sizeBytes = file.sizeBytes,
                 recoveredAtMs = now,
                 success = true,
-                message = "Recovered to Mo3ta-Recover/$targetName$trimmedNote",
+                message = "Recovered to Mo3ta-Recover/$targetName$trimmedNote$verifyNote",
             )
         } catch (e: Exception) {
             RecoveryRecord(
@@ -172,6 +177,59 @@ class RecoveryEngine(private val context: Context) {
                 success = false,
                 message = e.message ?: "Copy failed",
             )
+        }
+    }
+
+    /**
+     * Re-reads the freshly written copy and compares its SHA-256 with the
+     * source hash (only available when hashing is enabled). Returns a short
+     * suffix for the recovery message.
+     */
+    private fun verifyCopy(sourceHash: String?, targetUri: Uri): String {
+        if (sourceHash.isNullOrBlank()) return ""
+        val actual = sha256Of(targetUri) ?: return " · copy written (could not verify)"
+        return if (actual.equals(sourceHash, ignoreCase = true)) {
+            " · SHA-256 verified"
+        } else {
+            " · checksum mismatch (copy may be incomplete)"
+        }
+    }
+
+    /**
+     * Carved entries have no pre-computed hash (the segment is generated on the
+     * fly), so verification compares the written copy's size with the carved
+     * segment length.
+     */
+    private fun verifyCarvedCopy(file: ScannedFile, targetUri: Uri): String {
+        if (file.carveLength <= 0) return ""
+        val written = try {
+            DocumentFile.fromSingleUri(context, targetUri)?.length() ?: -1L
+        } catch (e: Exception) {
+            -1L
+        }
+        return when {
+            written < 0 -> " · copy written (could not verify)"
+            written == file.carveLength -> " · segment verified (${file.carveLength} bytes)"
+            else -> " · length mismatch (expected ${file.carveLength}, wrote $written)"
+        }
+    }
+
+    private fun sha256Of(uri: Uri): String? {
+        var input: java.io.InputStream? = null
+        return try {
+            input = context.contentResolver.openInputStream(uri) ?: return null
+            val digest = java.security.MessageDigest.getInstance("SHA-256")
+            val buffer = ByteArray(64 * 1024)
+            while (true) {
+                val read = input.read(buffer)
+                if (read <= 0) break
+                digest.update(buffer, 0, read)
+            }
+            digest.digest().joinToString("") { "%02x".format(it) }
+        } catch (e: Exception) {
+            null
+        } finally {
+            input?.close()
         }
     }
 

@@ -103,6 +103,52 @@ class FileIntegrityAnalyzerTest {
         assertEquals(core.size.toLong(), result.effectiveSizeBytes)
     }
 
+    private fun riff(formType: String, payload: ByteArray): ByteArray {
+        val chunkSize = 4 + payload.size
+        val sizeBytes = byteArrayOf(
+            (chunkSize and 0xFF).toByte(),
+            ((chunkSize shr 8) and 0xFF).toByte(),
+            ((chunkSize shr 16) and 0xFF).toByte(),
+            ((chunkSize shr 24) and 0xFF).toByte(),
+        )
+        return "RIFF".toByteArray() + sizeBytes + formType.toByteArray() + payload
+    }
+
+    @Test
+    fun webp_lengthComesFromRiffHeader() {
+        val core = riff("WEBP", byteArrayOf(1, 2, 3, 4))
+        val ok = analyze(core, "a.webp", "image/webp")
+        assertEquals(IntegrityStatus.OK, ok.integrity)
+        assertEquals(core.size.toLong(), ok.effectiveSizeBytes)
+
+        val trailing = analyze(core + "JUNK".toByteArray(), "a.webp", "image/webp")
+        assertEquals(IntegrityStatus.TRAILING_DATA, trailing.integrity)
+        assertEquals(core.size.toLong(), trailing.effectiveSizeBytes)
+    }
+
+    @Test
+    fun wav_lengthComesFromRiffHeader() {
+        val core = riff("WAVE", byteArrayOf(9, 9, 9))
+        val ok = analyze(core, "a.wav", "audio/wav")
+        assertEquals(IntegrityStatus.OK, ok.integrity)
+        assertEquals(core.size.toLong(), ok.effectiveSizeBytes)
+    }
+
+    @Test
+    fun sqlite_lengthComesFromPageHeader() {
+        val bytes = ByteArray(512)
+        "SQLite format 3\u0000".toByteArray().copyInto(bytes)
+        bytes[16] = 0x02 // page size 0x0200 = 512
+        bytes[17] = 0x00
+        bytes[31] = 0x01 // page count 1
+        val result = analyze(bytes, "a.sqlite", "application/vnd.sqlite3")
+        assertEquals(IntegrityStatus.OK, result.integrity)
+        assertEquals(512L, result.effectiveSizeBytes)
+
+        val truncated = analyze(bytes.copyOf(256), "a.sqlite", "application/vnd.sqlite3")
+        assertEquals(IntegrityStatus.TRUNCATED, truncated.integrity)
+    }
+
     @Test
     fun detectMime_magicWinsOverExtension() {
         val jpegHeader = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte())

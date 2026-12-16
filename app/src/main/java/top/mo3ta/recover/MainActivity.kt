@@ -19,6 +19,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
@@ -70,6 +71,7 @@ private fun Mo3taRecoverRoot(viewModel: RecoveryViewModel) {
     val navController = rememberNavController()
     val snackbarHostState = remember { SnackbarHostState() }
     val message by viewModel.message.collectAsState()
+    val context = LocalContext.current
 
     LaunchedEffect(message) {
         val text = message
@@ -130,6 +132,23 @@ private fun Mo3taRecoverRoot(viewModel: RecoveryViewModel) {
         navController.navigate(Routes.PREVIEW)
     }
 
+    fun openRecoveryFolder() {
+        val destination = viewModel.settings.value.destination
+        if (destination == null) {
+            viewModel.showMessage("Choose a recovery folder first (Settings → Recovery folder).")
+            return
+        }
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(Uri.parse(destination), "vnd.android.document/directory")
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        try {
+            context.startActivity(intent)
+        } catch (e: Exception) {
+            viewModel.showMessage("No file manager can open that folder. Change it in Settings.")
+        }
+    }
+
     Scaffold(snackbarHost = { SnackbarHost(snackbarHostState) }) { padding ->
         NavHost(
             navController = navController,
@@ -170,6 +189,7 @@ private fun Mo3taRecoverRoot(viewModel: RecoveryViewModel) {
                     onBack = { navController.popBackStack() },
                     onPreview = { file -> openFilePreview(file) },
                     onPickDestination = { destinationLauncher.launch(null) },
+                    onOpenRecoveryFolder = { openRecoveryFolder() },
                 )
             }
             composable(Routes.PREVIEW) {
@@ -191,6 +211,7 @@ private fun Mo3taRecoverRoot(viewModel: RecoveryViewModel) {
                     onQuickPickFolder = { docPath ->
                         quickPickLauncher.launch(buildTreePickIntent(docPath))
                     },
+                    onOpenRecoveryFolder = { openRecoveryFolder() },
                 )
             }
             composable(Routes.CARVE) {

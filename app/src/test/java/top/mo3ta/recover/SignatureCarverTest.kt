@@ -71,6 +71,50 @@ class SignatureCarverTest {
         assertTrue(carved.isEmpty())
     }
 
+    private fun riff(formType: String, payload: ByteArray): ByteArray {
+        val chunkSize = 4 + payload.size
+        return "RIFF".toByteArray() + byteArrayOf(
+            (chunkSize and 0xFF).toByte(),
+            ((chunkSize shr 8) and 0xFF).toByte(),
+            ((chunkSize shr 16) and 0xFF).toByte(),
+            ((chunkSize shr 24) and 0xFF).toByte(),
+        ) + formType.toByteArray() + payload
+    }
+
+    private fun sqlite(pageCount: Int = 1): ByteArray {
+        val bytes = ByteArray(512 * pageCount)
+        "SQLite format 3\u0000".toByteArray().copyInto(bytes)
+        bytes[16] = 0x02 // page size 512
+        bytes[17] = 0x00
+        bytes[28] = ((pageCount shr 24) and 0xFF).toByte()
+        bytes[29] = ((pageCount shr 16) and 0xFF).toByte()
+        bytes[30] = ((pageCount shr 8) and 0xFF).toByte()
+        bytes[31] = (pageCount and 0xFF).toByte()
+        return bytes
+    }
+
+    @Test
+    fun carvesWebpWavAndSqlite() {
+        val webp = riff("WEBP", "webp-data".toByteArray())
+        val wav = riff("WAVE", "wav-data".toByteArray())
+        val db = sqlite(pageCount = 2)
+        val image = ByteArray(20) { 0x11 } + webp +
+            ByteArray(10) { 0x22 } + wav +
+            ByteArray(10) { 0x33 } + db
+
+        val carved = SignatureCarver.carveBytes(image)
+
+        assertEquals(3, carved.size)
+        assertEquals("image/webp", carved[0].mimeType)
+        assertEquals(20L, carved[0].offset)
+        assertEquals(webp.size.toLong(), carved[0].length)
+        assertEquals("audio/wav", carved[1].mimeType)
+        assertEquals((20 + webp.size + 10).toLong(), carved[1].offset)
+        assertEquals(wav.size.toLong(), carved[1].length)
+        assertEquals("application/vnd.sqlite3", carved[2].mimeType)
+        assertEquals(db.size.toLong(), carved[2].length)
+    }
+
     @Test
     fun mp4BoxEndRefinement() {
         fun box(type: String, payload: ByteArray): ByteArray {

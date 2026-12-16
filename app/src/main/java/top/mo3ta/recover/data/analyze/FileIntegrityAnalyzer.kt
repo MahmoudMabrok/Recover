@@ -40,6 +40,39 @@ object FileIntegrityAnalyzer {
         val headerUnrecognized = detected.isBlank() &&
             type in setOf(AppType.JPEG, AppType.PNG, AppType.GIF, AppType.WEBP, AppType.PDF, AppType.ZIP, AppType.MP4)
 
+        // Formats that declare their exact length in the header need no
+        // streaming search: compare the declared length with the actual size.
+        val declaredLength = if (deepScan && sizeBytes > 0) containerLength(type, header) else null
+        if (declaredLength != null) {
+            val containerIntegrity = when {
+                headerUnrecognized -> IntegrityStatus.CORRUPT
+                mismatch -> IntegrityStatus.HEADER_MISMATCH
+                declaredLength == sizeBytes -> IntegrityStatus.OK
+                declaredLength in 1 until sizeBytes -> IntegrityStatus.TRAILING_DATA
+                else -> IntegrityStatus.TRUNCATED
+            }
+            val containerDetail = buildString {
+                when {
+                    headerUnrecognized ->
+                        append("File header does not match its type — contents may be corrupt or not a real $type file")
+                    mismatch ->
+                        append("Contents look like $detected but the file is labelled ${declaredMime.ifBlank { "unknown" }}")
+                    declaredLength == sizeBytes ->
+                        append("$type length matches the header-declared size")
+                    declaredLength in 1 until sizeBytes ->
+                        append("Extra ${sizeBytes - declaredLength} byte(s) after the $type payload — recovery trims them")
+                    else ->
+                        append("File is smaller than its $type header declares — file is likely truncated")
+                }
+            }
+            return Analysis(
+                detectedMimeType = detected,
+                integrity = containerIntegrity,
+                detail = containerDetail,
+                effectiveSizeBytes = if (declaredLength in 1..sizeBytes) declaredLength else sizeBytes,
+            )
+        }
+
         val fullScanEligible = deepScan &&
             sizeBytes in 1..MAX_FULL_SCAN_BYTES &&
             type in setOf(AppType.JPEG, AppType.PNG, AppType.PDF, AppType.ZIP, AppType.MP4)
@@ -128,6 +161,39 @@ object FileIntegrityAnalyzer {
             detail = detail,
             effectiveSizeBytes = effective,
         )
+    }
+
+    /**
+     * Exact payload length declared in the header for container formats that
+     * store their size (RIFF-based WebP/WAV and SQLite databases). Returns null
+     * when the header is too short or the length is implausible.
+     */
+    private fun containerLength(type: AppType, header: ByteArray): Long? = when (type) {
+        AppType.WEBP, AppType.WAV -> {
+            if (header.size < 8) {
+                null
+            } else {
+                val size = (header[4].toLong() and 0xFF) or
+                    ((header[5].toLong() and 0xFF) shl 8) or
+                    ((header[6].toLong() and 0xFF) shl 16) or
+                    ((header[7].toLong() and 0xFF) shl 24)
+                (8L + size).takeIf { it >= 8 }
+            }
+        }
+        AppType.SQLITE -> {
+            if (header.size < 32) {
+                null
+            } else {
+                val rawPageSize = ((header[16].toInt() and 0xFF) shl 8) or (header[17].toInt() and 0xFF)
+                val pageSize = if (rawPageSize == 1) 65536L else rawPageSize.toLong()
+                val pageCount = ((header[28].toLong() and 0xFF) shl 24) or
+                    ((header[29].toLong() and 0xFF) shl 16) or
+                    ((header[30].toLong() and 0xFF) shl 8) or
+                    (header[31].toLong() and 0xFF)
+                if (pageSize in 512..65536 && pageCount > 0) pageSize * pageCount else null
+            }
+        }
+        else -> null
     }
 
     // -- Magic-byte detection -------------------------------------------------

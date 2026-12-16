@@ -77,7 +77,7 @@ fun CarveScreen(
             Text(
                 "Choose a disk-image file (.img, .dd, raw dump) — for example one created on a PC, " +
                     "extracted from a backup, or exported from another tool. Mo3ta-Recover scans it on this device " +
-                    "for JPEG, PNG, MP4, PDF and ZIP signatures and lists every file it can carve out. " +
+                    "for JPEG, PNG, WebP, WAV, SQLite, MP4, PDF and ZIP signatures and lists every file it can carve out. " +
                     "Nothing is uploaded; large images are streamed, not loaded into memory.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,

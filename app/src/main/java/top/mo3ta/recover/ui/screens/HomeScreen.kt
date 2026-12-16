@@ -197,7 +197,7 @@ fun HomeScreen(
                     Text("Advanced: carve a disk image (no root)", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                     Text(
                         "Pick a disk-image file (.img/.dd/raw dump) made on a PC or extracted with a backup tool. " +
-                            "Mo3ta-Recover carves photos, videos, PDFs and ZIPs out of it by their signatures. " +
+                            "Mo3ta-Recover carves photos (JPEG/PNG/WebP), audio (WAV), SQLite databases, MP4 videos, PDFs and ZIPs out of it by their signatures. " +
                             "Results appear in the scan list marked “Carved”.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -223,7 +223,8 @@ fun HomeScreen(
                     FilterChip(selected = false, onClick = { onQuickPickFolder("primary:") }, label = { Text("Internal storage") })
                 }
                 Text(
-                    "Tip: enable “Include hidden files” in Settings, then scan DCIM to also catch .thumbnails leftovers.",
+                    "Tip: enable “Include hidden files” in Settings, then scan DCIM to also catch .thumbnails leftovers. " +
+                        "PDFs and other documents in Download are only visible after you add that folder (use the Download quick-pick).",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

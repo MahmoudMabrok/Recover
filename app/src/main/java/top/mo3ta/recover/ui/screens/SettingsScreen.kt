@@ -48,6 +48,7 @@ fun SettingsScreen(
     onPickScanFolder: () -> Unit,
     onPickDestination: () -> Unit,
     onQuickPickFolder: (String) -> Unit = {},
+    onOpenRecoveryFolder: () -> Unit = {},
 ) {
     val settings by viewModel.settings.collectAsState()
     val context = LocalContext.current
@@ -188,6 +189,11 @@ fun SettingsScreen(
                         Text(if (settings.destination == null) "Choose recovery folder" else "Change recovery folder")
                     }
                     if (settings.destination != null) {
+                        OutlinedButton(onClick = onOpenRecoveryFolder, modifier = Modifier.fillMaxWidth()) {
+                            Icon(Icons.Filled.FolderOpen, contentDescription = null)
+                            Spacer(Modifier.size(8.dp))
+                            Text("Open recovery folder")
+                        }
                         TextButton(onClick = { viewModel.setDestination(null) }, modifier = Modifier.fillMaxWidth()) {
                             Text("Forget recovery folder")
                         }
@@ -204,7 +210,7 @@ fun SettingsScreen(
 
             Card(Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("About Mo3ta-Recover 1.1.0", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                    Text("About Mo3ta-Recover 1.2.0", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                     Text(
                         "Mo3ta-Recover finds photos, videos, audio and documents that are in Android trash (Android 11+), missing from the media index, or left in folders you select. " +
                             "Deep analysis checks file signatures and end markers. Disk-image carving (Home → Carve a disk image) extracts files from a .img/.dd image you provide — no root needed. " +

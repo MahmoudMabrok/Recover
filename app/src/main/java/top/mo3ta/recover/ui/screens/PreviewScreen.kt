@@ -21,6 +21,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.Restore
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -33,6 +34,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -44,9 +46,15 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.exifinterface.media.ExifInterface
 import coil.compose.AsyncImage
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import top.mo3ta.recover.data.model.FileKind
+import top.mo3ta.recover.data.model.ScannedFile
+import top.mo3ta.recover.data.recovery.CarvedPreviewCache
 import top.mo3ta.recover.ui.RecoveryViewModel
+import java.io.File
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -60,6 +68,18 @@ fun PreviewScreen(
     val selection by viewModel.selection.collectAsState()
     val context = LocalContext.current
     var openError by remember { mutableStateOf<String?>(null) }
+    val current = file
+    var exifRows by remember(current?.dedupKey) { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
+    LaunchedEffect(current?.dedupKey) {
+        exifRows = if (current != null &&
+            current.kind == FileKind.IMAGE &&
+            current.source.name != "CARVED_IMAGE"
+        ) {
+            withContext(Dispatchers.IO) { readExif(context, current.uriString) }
+        } else {
+            emptyList()
+        }
+    }
 
     Scaffold(
         topBar = {
@@ -73,7 +93,6 @@ fun PreviewScreen(
             )
         },
     ) { padding ->
-        val current = file
         if (current == null) {
             Box(Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.Center) {
                 Text("No file selected.")
@@ -95,12 +114,7 @@ fun PreviewScreen(
                 contentAlignment = Alignment.Center,
             ) {
                 when {
-                    current.source.name == "CARVED_IMAGE" -> Icon(
-                        kindIcon(current.kind),
-                        contentDescription = kindLabel(current.kind),
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(96.dp),
-                    )
+                    current.source.name == "CARVED_IMAGE" -> CarvedMediaPreview(current)
                     current.kind == FileKind.IMAGE -> AsyncImage(
                         model = Uri.parse(current.uriString),
                         contentDescription = current.name,
@@ -157,33 +171,71 @@ fun PreviewScreen(
                     }
                 }
 
+                if (exifRows.isNotEmpty()) {
+                    Card(Modifier.fillMaxWidth()) {
+                        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(
+                                "Photo metadata (EXIF)",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold,
+                            )
+                            exifRows.forEach { (label, value) -> DetailRow(label, value) }
+                        }
+                    }
+                }
+
                 if (openError != null) {
                     Text(openError!!, color = MaterialTheme.colorScheme.error)
                 }
 
-                if (current.source.name != "CARVED_IMAGE") OutlinedButton(
-                    onClick = {
-                        openError = null
-                        val intent = Intent(Intent.ACTION_VIEW).apply {
-                            setDataAndType(
-                                Uri.parse(current.uriString),
-                                current.mimeType.ifBlank { "*/*" },
-                            )
-                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                        }
-                        try {
-                            context.startActivity(intent)
-                        } catch (e: ActivityNotFoundException) {
-                            openError = "No app on this device can open this file type."
-                        } catch (e: Exception) {
-                            openError = e.message ?: "Could not open file"
-                        }
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Icon(Icons.Filled.OpenInNew, contentDescription = null)
-                    Spacer(Modifier.size(8.dp))
-                    Text("Open in another app")
+                if (current.source.name != "CARVED_IMAGE") {
+                    OutlinedButton(
+                        onClick = {
+                            openError = null
+                            val intent = Intent(Intent.ACTION_VIEW).apply {
+                                setDataAndType(
+                                    Uri.parse(current.uriString),
+                                    current.mimeType.ifBlank { "*/*" },
+                                )
+                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            }
+                            try {
+                                context.startActivity(intent)
+                            } catch (e: ActivityNotFoundException) {
+                                openError = "No app on this device can open this file type."
+                            } catch (e: Exception) {
+                                openError = e.message ?: "Could not open file"
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Icon(Icons.Filled.OpenInNew, contentDescription = null)
+                        Spacer(Modifier.size(8.dp))
+                        Text("Open in another app")
+                    }
+
+                    OutlinedButton(
+                        onClick = {
+                            openError = null
+                            val share = Intent(Intent.ACTION_SEND).apply {
+                                type = current.mimeType.ifBlank { "*/*" }
+                                putExtra(Intent.EXTRA_STREAM, Uri.parse(current.uriString))
+                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            }
+                            try {
+                                context.startActivity(
+                                    Intent.createChooser(share, "Share ${current.name}"),
+                                )
+                            } catch (e: Exception) {
+                                openError = e.message ?: "Could not share this file"
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Icon(Icons.Filled.Share, contentDescription = null)
+                        Spacer(Modifier.size(8.dp))
+                        Text("Share file")
+                    }
                 }
 
                 val isSelected = current.dedupKey in selection
@@ -193,12 +245,7 @@ fun PreviewScreen(
                     }
                 } else {
                     Button(
-                        onClick = {
-                            if (!isSelected) viewModel.toggleSelection(current.dedupKey)
-                            if (current.dedupKey !in selection) {
-                                viewModel.startRecovery()
-                            }
-                        },
+                        onClick = { viewModel.recoverSingle(current) },
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Icon(Icons.Filled.Restore, contentDescription = null)
@@ -229,6 +276,64 @@ private fun DetailRow(label: String, value: String) {
             modifier = Modifier.weight(0.35f),
         )
         Text(value, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(0.65f))
+    }
+}
+
+@Composable
+private fun CarvedMediaPreview(file: ScannedFile) {
+    val context = LocalContext.current
+    var cached by remember(file.dedupKey) { mutableStateOf<File?>(null) }
+    var failed by remember(file.dedupKey) { mutableStateOf(false) }
+    LaunchedEffect(file.dedupKey) {
+        cached = CarvedPreviewCache.extract(context, file)
+    }
+    val fileRef = cached
+    when {
+        fileRef != null && file.kind == FileKind.IMAGE && !failed -> AsyncImage(
+            model = fileRef,
+            contentDescription = file.name,
+            contentScale = ContentScale.Fit,
+            onError = { failed = true },
+            modifier = Modifier.fillMaxSize(),
+        )
+        fileRef != null && file.kind == FileKind.VIDEO -> VideoPreview(
+            uriString = Uri.fromFile(fileRef).toString(),
+        )
+        else -> Icon(
+            kindIcon(file.kind),
+            contentDescription = kindLabel(file.kind),
+            tint = MaterialTheme.colorScheme.primary,
+            modifier = Modifier.size(96.dp),
+        )
+    }
+}
+
+private suspend fun readExif(context: android.content.Context, uriString: String): List<Pair<String, String>> {
+    return try {
+        context.contentResolver.openInputStream(Uri.parse(uriString))?.use { stream ->
+            val exif = ExifInterface(stream)
+            buildList {
+                fun add(label: String, tag: String) {
+                    exif.getAttribute(tag)?.takeIf { it.isNotBlank() }?.let { add(label to it) }
+                }
+                add("Camera make", ExifInterface.TAG_MAKE)
+                add("Camera model", ExifInterface.TAG_MODEL)
+                add("Taken", ExifInterface.TAG_DATETIME_ORIGINAL)
+                add("Aperture", ExifInterface.TAG_F_NUMBER)
+                add("Exposure", ExifInterface.TAG_EXPOSURE_TIME)
+                add("ISO", ExifInterface.TAG_ISO_SPEED_RATINGS)
+                add("Focal length", ExifInterface.TAG_FOCAL_LENGTH)
+                val width = exif.getAttributeInt(ExifInterface.TAG_IMAGE_WIDTH, 0)
+                val height = exif.getAttributeInt(ExifInterface.TAG_IMAGE_LENGTH, 0)
+                if (width > 0 && height > 0) add("Dimensions" to "$width × $height")
+                val latLong = FloatArray(2)
+                if (exif.getLatLong(latLong)) {
+                    add("Location" to "%.5f, %.5f".format(latLong[0], latLong[1]))
+                }
+            }
+        } ?: emptyList()
+    } catch (e: Exception) {
+        emptyList()
     }
 }
 

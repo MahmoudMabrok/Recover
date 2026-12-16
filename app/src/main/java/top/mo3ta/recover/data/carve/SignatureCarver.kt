@@ -16,18 +16,31 @@ data class CarvedCandidate(
 /**
  * Streaming signature carver for disk images (`*.img`, `*.dd`, raw dumps, …).
  * Works entirely on a file the user picks — no root needed. It scans for
- * JPEG/PNG/PDF/ZIP starts and ends each candidate at its format end marker;
- * MP4 candidates (found via the `ftyp` box) end at the next candidate or EOF
- * and can be refined afterwards by box-walking (see [refineMp4Length]).
+ * JPEG/PNG/PDF/ZIP/WebP/WAV/SQLite starts and ends each candidate at its format
+ * end marker; MP4 candidates (found via the `ftyp` box) end at the next
+ * candidate or EOF and can be refined afterwards by box-walking (see
+ * [refineMp4Length]).
  */
 object SignatureCarver {
 
-    private enum class Sig(val pattern: ByteArray, val mime: String) {
+    /**
+     * @param startBack bytes between the pattern's first byte and the real file
+     *   start (e.g. `ftyp` sits 4 bytes into an MP4 box, `WEBP` 8 bytes into a
+     *   RIFF container).
+     */
+    private enum class Sig(
+        val pattern: ByteArray,
+        val mime: String,
+        val startBack: Int = 0,
+    ) {
         JPEG(byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte()), "image/jpeg"),
         PNG(byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A), "image/png"),
         PDF("%PDF-".toByteArray(Charsets.US_ASCII), "application/pdf"),
         ZIP(byteArrayOf(0x50, 0x4B, 0x03, 0x04), "application/zip"),
-        MP4("ftyp".toByteArray(Charsets.US_ASCII), "video/mp4"),
+        MP4("ftyp".toByteArray(Charsets.US_ASCII), "video/mp4", startBack = 4),
+        WEBP("WEBP".toByteArray(Charsets.US_ASCII), "image/webp", startBack = 8),
+        WAV("WAVE".toByteArray(Charsets.US_ASCII), "audio/wav", startBack = 8),
+        SQLITE("SQLite format 3\u0000".toByteArray(Charsets.US_ASCII), "application/vnd.sqlite3"),
     }
 
     private class GrowableBuffer {
@@ -116,15 +129,14 @@ object SignatureCarver {
                 continue@searchLoop
             }
 
-            val (sig, patternIndex) = hit
-            val startIndex = if (sig == Sig.MP4) patternIndex - 4 else patternIndex
+            val (sig, startIndex) = hit
             val startAbs = combinedStart + startIndex
             val candidate = GrowableBuffer()
             candidate.append(combined, startIndex, combined.size - startIndex)
             var searchFrom = 0
 
             collectLoop@ while (true) {
-                val endRel = terminatorEnd(candidate, sig, searchFrom)
+                val endRel = terminatorEnd(candidate, sig, searchFrom, maxCandidateBytes)
                 if (endRel != null && endRel >= 0) {
                     candidates += CarvedCandidate(
                         mimeType = sig.mime,
@@ -144,9 +156,8 @@ object SignatureCarver {
                 if (sig == Sig.MP4) {
                     val nextHit = findEarliestInBuffer(candidate, fromIndex = maxOf(8, searchFrom))
                     if (nextHit != null) {
-                        val (nextSig, nextPatternIndex) = nextHit
-                        val nextStart = if (nextSig == Sig.MP4) nextPatternIndex - 4 else nextPatternIndex
-                        if (nextStart in 8 until candidate.size) {
+                        val (nextSig, nextStart) = nextHit
+                        if (nextSig != sig && nextStart in 8 until candidate.size) {
                             candidates += CarvedCandidate(
                                 mimeType = sig.mime,
                                 offset = startAbs,
@@ -217,7 +228,12 @@ object SignatureCarver {
         )
 
     /** Returns the end offset (relative to candidate start) or null = need more data. */
-    private fun terminatorEnd(buffer: GrowableBuffer, sig: Sig, fromIndex: Int): Int? {
+    private fun terminatorEnd(
+        buffer: GrowableBuffer,
+        sig: Sig,
+        fromIndex: Int,
+        maxCandidateBytes: Long,
+    ): Int? {
         return when (sig) {
             Sig.JPEG -> {
                 val idx = buffer.find(byteArrayOf(0xFF.toByte(), 0xD9.toByte()), maxOf(fromIndex, 3))
@@ -242,6 +258,36 @@ object SignatureCarver {
                 }
             }
             Sig.MP4 -> null // handled via next-signature / EOF
+            Sig.WEBP, Sig.WAV -> {
+                if (buffer.size < 8) {
+                    null
+                } else {
+                    // RIFF chunk size is little-endian at bytes 4..8 and excludes
+                    // the 8-byte "RIFF"+size header.
+                    val size = buffer.byteAt(4) or
+                        (buffer.byteAt(5) shl 8) or
+                        (buffer.byteAt(6) shl 16) or
+                        (buffer.byteAt(7) shl 24)
+                    val total = 8L + (size.toLong() and 0xFFFFFFFFL)
+                    if (total in 8..maxCandidateBytes) total.toInt() else null
+                }
+            }
+            Sig.SQLITE -> {
+                if (buffer.size < 32) {
+                    null
+                } else {
+                    // Big-endian page size (bytes 16-17, 1 means 65536) and
+                    // page count (bytes 28-31) give the exact database size.
+                    val rawPageSize = (buffer.byteAt(16) shl 8) or buffer.byteAt(17)
+                    val pageSize = if (rawPageSize == 1) 65536 else rawPageSize
+                    val pageCount = (buffer.byteAt(28).toLong() shl 24) or
+                        (buffer.byteAt(29).toLong() shl 16) or
+                        (buffer.byteAt(30).toLong() shl 8) or
+                        buffer.byteAt(31).toLong()
+                    val total = pageSize.toLong() * pageCount
+                    if (total in 512..maxCandidateBytes) total.toInt() else null
+                }
+            }
         }
     }
 
@@ -252,23 +298,12 @@ object SignatureCarver {
             while (true) {
                 val idx = FileIntegrityAnalyzer.indexOf(bytes, sig.pattern, from)
                 if (idx < 0) break
-                if (sig == Sig.MP4) {
-                    // Need the 4 size bytes before "ftyp"; validate plausibility (ftyp box is small).
-                    if (idx >= 4) {
-                        val size = ((bytes[idx - 4].toInt() and 0xFF) shl 24) or
-                            ((bytes[idx - 3].toInt() and 0xFF) shl 16) or
-                            ((bytes[idx - 2].toInt() and 0xFF) shl 8) or
-                            (bytes[idx - 1].toInt() and 0xFF)
-                        if (size in 8..1_000_000) {
-                            if (best == null || idx - 4 < best.second) best = sig to idx
-                            break
-                        }
-                    }
-                    from = idx + 1
-                } else {
-                    if (best == null || idx < best.second) best = sig to idx
+                val start = idx - sig.startBack
+                if (start >= 0 && isValidStart(bytes, sig, idx)) {
+                    if (best == null || start < best.second) best = sig to start
                     break
                 }
+                from = idx + 1
             }
         }
         return best
@@ -281,25 +316,64 @@ object SignatureCarver {
             while (true) {
                 val idx = buffer.find(sig.pattern, from)
                 if (idx < 0) break
-                if (sig == Sig.MP4) {
-                    if (idx >= 4) {
-                        val size = (buffer.byteAt(idx - 4) shl 24) or
-                            (buffer.byteAt(idx - 3) shl 16) or
-                            (buffer.byteAt(idx - 2) shl 8) or
-                            buffer.byteAt(idx - 1)
-                        if (size in 8..1_000_000) {
-                            if (best == null || idx - 4 < best.second) best = sig to idx
-                            break
-                        }
-                    }
-                    from = idx + 1
-                } else {
-                    if (best == null || idx < best.second) best = sig to idx
+                val start = idx - sig.startBack
+                if (start >= 0 && isValidStart(buffer, sig, idx)) {
+                    if (best == null || start < best.second) best = sig to start
                     break
                 }
+                from = idx + 1
             }
         }
         return best
+    }
+
+    /** Validates bytes preceding a pattern (MP4 box size, RIFF magic, …). */
+    private fun isValidStart(bytes: ByteArray, sig: Sig, idx: Int): Boolean = when (sig) {
+        Sig.MP4 -> {
+            if (idx < 4) {
+                false
+            } else {
+                val size = ((bytes[idx - 4].toInt() and 0xFF) shl 24) or
+                    ((bytes[idx - 3].toInt() and 0xFF) shl 16) or
+                    ((bytes[idx - 2].toInt() and 0xFF) shl 8) or
+                    (bytes[idx - 1].toInt() and 0xFF)
+                size in 8..1_000_000
+            }
+        }
+        Sig.WEBP, Sig.WAV -> hasRiffMagicAt(bytes, idx - 8)
+        else -> true
+    }
+
+    private fun isValidStart(buffer: GrowableBuffer, sig: Sig, idx: Int): Boolean = when (sig) {
+        Sig.MP4 -> {
+            if (idx < 4) {
+                false
+            } else {
+                val size = (buffer.byteAt(idx - 4) shl 24) or
+                    (buffer.byteAt(idx - 3) shl 16) or
+                    (buffer.byteAt(idx - 2) shl 8) or
+                    buffer.byteAt(idx - 1)
+                size in 8..1_000_000
+            }
+        }
+        Sig.WEBP, Sig.WAV -> hasRiffMagicAt(buffer, idx - 8)
+        else -> true
+    }
+
+    private fun hasRiffMagicAt(bytes: ByteArray, start: Int): Boolean {
+        if (start < 0 || start + 4 > bytes.size) return false
+        return bytes[start] == 'R'.code.toByte() &&
+            bytes[start + 1] == 'I'.code.toByte() &&
+            bytes[start + 2] == 'F'.code.toByte() &&
+            bytes[start + 3] == 'F'.code.toByte()
+    }
+
+    private fun hasRiffMagicAt(buffer: GrowableBuffer, start: Int): Boolean {
+        if (start < 0 || start + 4 > buffer.size) return false
+        return buffer.byteAt(start) == 'R'.code &&
+            buffer.byteAt(start + 1) == 'I'.code &&
+            buffer.byteAt(start + 2) == 'F'.code &&
+            buffer.byteAt(start + 3) == 'F'.code
     }
 
     const val DEFAULT_MAX_CANDIDATE_BYTES: Long = 128L * 1024 * 1024

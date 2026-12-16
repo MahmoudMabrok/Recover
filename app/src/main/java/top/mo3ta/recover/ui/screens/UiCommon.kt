@@ -2,7 +2,10 @@ package top.mo3ta.recover.ui.screens
 
 import android.content.Context
 import android.net.Uri
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Image
@@ -11,16 +14,28 @@ import androidx.compose.material.icons.filled.InsertDriveFile
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.documentfile.provider.DocumentFile
+import coil.compose.AsyncImage
 import top.mo3ta.recover.data.classify.FileClassifier
 import top.mo3ta.recover.data.model.FileKind
 import top.mo3ta.recover.data.model.FileStatus
 import top.mo3ta.recover.data.model.IntegrityStatus
+import top.mo3ta.recover.data.model.ScannedFile
+import top.mo3ta.recover.data.recovery.CarvedPreviewCache
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -91,4 +106,39 @@ fun integrityLabel(status: IntegrityStatus): String = when (status) {
 fun IntegrityBadge(status: IntegrityStatus) {
     if (status == IntegrityStatus.UNKNOWN || status == IntegrityStatus.OK) return
     AssistChip(onClick = {}, label = { Text(integrityLabel(status)) })
+}
+
+/**
+ * Thumbnail for a carved entry: extracts the segment to the cache on demand
+ * (images only) and falls back to a kind icon for other types.
+ */
+@Composable
+fun CarvedThumbnail(file: ScannedFile, modifier: Modifier = Modifier) {
+    val context = LocalContext.current
+    var model by remember(file.dedupKey) { mutableStateOf<Any?>(null) }
+    var failed by remember(file.dedupKey) { mutableStateOf(false) }
+    LaunchedEffect(file.dedupKey) {
+        if (file.kind == FileKind.IMAGE) {
+            model = CarvedPreviewCache.extract(context, file)
+        }
+    }
+    Box(modifier, contentAlignment = Alignment.Center) {
+        val current = model
+        if (current != null && file.kind == FileKind.IMAGE && !failed) {
+            AsyncImage(
+                model = current,
+                contentDescription = file.name,
+                contentScale = ContentScale.Crop,
+                onError = { failed = true },
+                modifier = Modifier.fillMaxSize(),
+            )
+        } else {
+            Icon(
+                kindIcon(file.kind),
+                contentDescription = kindLabel(file.kind),
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(48.dp),
+            )
+        }
+    }
 }

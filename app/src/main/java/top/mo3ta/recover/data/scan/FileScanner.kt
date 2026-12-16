@@ -11,6 +11,7 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.withContext
 import top.mo3ta.recover.data.analyze.FileIntegrityAnalyzer
+import top.mo3ta.recover.data.carve.CarveNaming
 import top.mo3ta.recover.data.carve.SignatureCarver
 import top.mo3ta.recover.data.classify.FileClassifier
 import top.mo3ta.recover.data.db.ScannedFileDao
@@ -23,7 +24,6 @@ import top.mo3ta.recover.data.model.ScanProgress
 import top.mo3ta.recover.data.model.ScannedFile
 import java.io.InputStream
 import java.security.MessageDigest
-import java.util.Locale
 
 /**
  * Orchestrates scans:
@@ -183,11 +183,8 @@ class FileScanner(
         }
 
         val baseName = sourceName.substringBeforeLast('.', sourceName)
-            .replace(Regex("[^A-Za-z0-9_-]"), "_")
-            .ifBlank { "carved" }
         val entities = refined.mapIndexed { index, candidate ->
-            val ext = extensionForMime(candidate.mimeType)
-            val name = "%s_%04d_%08X.%s".format(Locale.ROOT, index + 1, candidate.offset, ext)
+            val name = CarveNaming.fileName(baseName, index + 1, candidate.offset, candidate.mimeType)
             ScannedFile(
                 dedupKey = "carve|$sourceUriString|${candidate.offset}|${candidate.mimeType}",
                 name = name,
@@ -227,15 +224,6 @@ class FileScanner(
         } finally {
             stream?.close()
         }
-    }
-
-    private fun extensionForMime(mime: String): String = when (mime) {
-        "image/jpeg" -> "jpg"
-        "image/png" -> "png"
-        "application/pdf" -> "pdf"
-        "application/zip" -> "zip"
-        "video/mp4" -> "mp4"
-        else -> "bin"
     }
 
     private fun sha256Of(uriString: String): String? {

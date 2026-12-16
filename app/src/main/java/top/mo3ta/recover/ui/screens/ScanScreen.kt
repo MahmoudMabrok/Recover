@@ -100,7 +100,28 @@ fun ScanScreen(
                         "Found ${current.found} file(s). Select the ones you want to recover.",
                         style = MaterialTheme.typography.bodyMedium,
                     )
+                    if (current.found == 0) {
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            "No files found yet. If you just added or copied files, Android may still be " +
+                                "indexing them — wait a few seconds and scan again. Documents in Download " +
+                                "are only visible after you add that folder with the Download quick-pick.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                     Spacer(Modifier.height(24.dp))
+                    if (current.found == 0) {
+                        OutlinedButton(
+                            onClick = { viewModel.startScan() },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Icon(Icons.Filled.Search, contentDescription = null)
+                            Spacer(Modifier.size(8.dp))
+                            Text("Scan again")
+                        }
+                        Spacer(Modifier.height(12.dp))
+                    }
                     Button(onClick = onDone, modifier = Modifier.fillMaxWidth()) {
                         Text("View results")
                         Spacer(Modifier.size(8.dp))
