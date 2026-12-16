@@ -423,7 +423,7 @@ fun SettingsScreen(
                             ) {
                                 Text("Mo3ta-Recover", style = MaterialTheme.typography.titleMedium)
                                 TagPill(
-                                    text = "v1.2.0",
+                                    text = "v1.3.0",
                                     containerColor = MaterialTheme.colorScheme.surfaceContainer,
                                     contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )

@@ -9,7 +9,7 @@ index, hidden leftovers, and files inside folders you pick.
 
 - **Package:** `top.mo3ta.recover`
 - **minSdk:** 26 (Android 8.0) · **targetSdk:** 36
-- **Version:** 1.2.0
+- **Version:** 1.3.0
 - **100% on-device.** No accounts, no uploads, no analytics. See [PRIVACY.md](PRIVACY.md).
 
 ## Honest limitations
