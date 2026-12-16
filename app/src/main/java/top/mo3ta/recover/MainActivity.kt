@@ -7,29 +7,33 @@ import android.provider.DocumentsContract
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
-import androidx.compose.foundation.layout.padding
-import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SnackbarHost
+import androidx.compose.animation.AnimatedContentTransitionScope
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
-import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
-import top.mo3ta.recover.data.permission.PermissionHelper
+import androidx.navigation.navArgument
 import top.mo3ta.recover.data.model.ScannedFile
+import top.mo3ta.recover.data.permission.PermissionHelper
 import top.mo3ta.recover.ui.RecoveryViewModel
 import top.mo3ta.recover.ui.screens.CarveScreen
 import top.mo3ta.recover.ui.screens.HistoryScreen
 import top.mo3ta.recover.ui.screens.HomeScreen
 import top.mo3ta.recover.ui.screens.PreviewScreen
+import top.mo3ta.recover.ui.screens.ResultFilter
 import top.mo3ta.recover.ui.screens.ResultsScreen
 import top.mo3ta.recover.ui.screens.ScanScreen
 import top.mo3ta.recover.ui.screens.SettingsScreen
@@ -38,11 +42,15 @@ import top.mo3ta.recover.ui.theme.Mo3taRecoverTheme
 private object Routes {
     const val HOME = "home"
     const val SCAN = "scan"
-    const val RESULTS = "results"
+    const val RESULTS_BASE = "results"
+    const val RESULTS = "results?filter={filter}"
     const val PREVIEW = "preview"
     const val HISTORY = "history"
     const val SETTINGS = "settings"
     const val CARVE = "carve"
+
+    fun results(filter: ResultFilter = ResultFilter.ALL): String =
+        "$RESULTS_BASE?filter=${filter.name}"
 }
 
 class MainActivity : ComponentActivity() {
@@ -52,6 +60,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         setContent {
             Mo3taRecoverTheme {
@@ -149,79 +158,114 @@ private fun Mo3taRecoverRoot(viewModel: RecoveryViewModel) {
         }
     }
 
-    Scaffold(snackbarHost = { SnackbarHost(snackbarHostState) }) { padding ->
-        NavHost(
-            navController = navController,
-            startDestination = Routes.HOME,
-            modifier = Modifier.padding(padding),
-        ) {
-            composable(Routes.HOME) {
-                HomeScreen(
-                    viewModel = viewModel,
-                    onRequestPermissions = {
-                        permissionLauncher.launch(PermissionHelper.permissionsToRequest())
-                    },
-                    onPickScanFolder = { scanFolderLauncher.launch(null) },
-                    onQuickPickFolder = { docPath ->
-                        quickPickLauncher.launch(buildTreePickIntent(docPath))
-                    },
-                    onOpenCarve = { navController.navigate(Routes.CARVE) },
-                    onStartScan = { navController.navigate(Routes.SCAN) },
-                    onOpenResults = { navController.navigate(Routes.RESULTS) },
-                    onOpenHistory = { navController.navigate(Routes.HISTORY) },
-                    onOpenSettings = { navController.navigate(Routes.SETTINGS) },
-                )
-            }
-            composable(Routes.SCAN) {
-                ScanScreen(
-                    viewModel = viewModel,
-                    onDone = {
-                        navController.navigate(Routes.RESULTS) {
-                            popUpTo(Routes.HOME)
-                        }
-                    },
-                    onBack = { navController.popBackStack() },
-                )
-            }
-            composable(Routes.RESULTS) {
-                ResultsScreen(
-                    viewModel = viewModel,
-                    onBack = { navController.popBackStack() },
-                    onPreview = { file -> openFilePreview(file) },
-                    onPickDestination = { destinationLauncher.launch(null) },
-                    onOpenRecoveryFolder = { openRecoveryFolder() },
-                )
-            }
-            composable(Routes.PREVIEW) {
-                PreviewScreen(
-                    viewModel = viewModel,
-                    onBack = { navController.popBackStack() },
-                    onPickDestination = { destinationLauncher.launch(null) },
-                )
-            }
-            composable(Routes.HISTORY) {
-                HistoryScreen(viewModel = viewModel, onBack = { navController.popBackStack() })
-            }
-            composable(Routes.SETTINGS) {
-                SettingsScreen(
-                    viewModel = viewModel,
-                    onBack = { navController.popBackStack() },
-                    onPickScanFolder = { scanFolderLauncher.launch(null) },
-                    onPickDestination = { destinationLauncher.launch(null) },
-                    onQuickPickFolder = { docPath ->
-                        quickPickLauncher.launch(buildTreePickIntent(docPath))
-                    },
-                    onOpenRecoveryFolder = { openRecoveryFolder() },
-                )
-            }
-            composable(Routes.CARVE) {
-                CarveScreen(
-                    viewModel = viewModel,
-                    onBack = { navController.popBackStack() },
-                    onPickImageFile = { imageFileLauncher.launch(arrayOf("*/*")) },
-                    onOpenResults = { navController.navigate(Routes.RESULTS) },
-                )
-            }
+    NavHost(
+        navController = navController,
+        startDestination = Routes.HOME,
+        enterTransition = {
+            fadeIn(animationSpec = tween(220)) +
+                slideIntoContainer(AnimatedContentTransitionScope.SlideDirection.Start, tween(220)) { it / 10 }
+        },
+        exitTransition = {
+            fadeOut(animationSpec = tween(180))
+        },
+        popEnterTransition = {
+            fadeIn(animationSpec = tween(200))
+        },
+        popExitTransition = {
+            fadeOut(animationSpec = tween(180)) +
+                slideOutOfContainer(AnimatedContentTransitionScope.SlideDirection.End, tween(200)) { it / 10 }
+        },
+    ) {
+        composable(Routes.HOME) {
+            HomeScreen(
+                viewModel = viewModel,
+                snackbarHostState = snackbarHostState,
+                onRequestPermissions = {
+                    permissionLauncher.launch(PermissionHelper.permissionsToRequest())
+                },
+                onPickScanFolder = { scanFolderLauncher.launch(null) },
+                onQuickPickFolder = { docPath ->
+                    quickPickLauncher.launch(buildTreePickIntent(docPath))
+                },
+                onOpenCarve = { navController.navigate(Routes.CARVE) },
+                onStartScan = { navController.navigate(Routes.SCAN) },
+                onOpenResults = { filter -> navController.navigate(Routes.results(filter)) },
+                onOpenHistory = { navController.navigate(Routes.HISTORY) },
+                onOpenSettings = { navController.navigate(Routes.SETTINGS) },
+            )
+        }
+        composable(Routes.SCAN) {
+            ScanScreen(
+                viewModel = viewModel,
+                snackbarHostState = snackbarHostState,
+                onDone = {
+                    navController.navigate(Routes.results(ResultFilter.ALL)) {
+                        popUpTo(Routes.HOME)
+                    }
+                },
+                onBack = { navController.popBackStack() },
+            )
+        }
+        composable(
+            route = Routes.RESULTS,
+            arguments = listOf(
+                navArgument("filter") {
+                    type = NavType.StringType
+                    defaultValue = ResultFilter.ALL.name
+                },
+            ),
+        ) { backStackEntry ->
+            val filterName = backStackEntry.arguments?.getString("filter")
+            val initialFilter = runCatching {
+                ResultFilter.valueOf(filterName ?: ResultFilter.ALL.name)
+            }.getOrDefault(ResultFilter.ALL)
+            ResultsScreen(
+                viewModel = viewModel,
+                snackbarHostState = snackbarHostState,
+                initialFilter = initialFilter,
+                onBack = { navController.popBackStack() },
+                onPreview = { file -> openFilePreview(file) },
+                onPickDestination = { destinationLauncher.launch(null) },
+                onOpenRecoveryFolder = { openRecoveryFolder() },
+            )
+        }
+        composable(Routes.PREVIEW) {
+            PreviewScreen(
+                viewModel = viewModel,
+                snackbarHostState = snackbarHostState,
+                onBack = { navController.popBackStack() },
+                onPickDestination = { destinationLauncher.launch(null) },
+            )
+        }
+        composable(Routes.HISTORY) {
+            HistoryScreen(
+                viewModel = viewModel,
+                snackbarHostState = snackbarHostState,
+                onBack = { navController.popBackStack() },
+                onOpenRecoveryFolder = { openRecoveryFolder() },
+            )
+        }
+        composable(Routes.SETTINGS) {
+            SettingsScreen(
+                viewModel = viewModel,
+                snackbarHostState = snackbarHostState,
+                onBack = { navController.popBackStack() },
+                onPickScanFolder = { scanFolderLauncher.launch(null) },
+                onPickDestination = { destinationLauncher.launch(null) },
+                onQuickPickFolder = { docPath ->
+                    quickPickLauncher.launch(buildTreePickIntent(docPath))
+                },
+                onOpenRecoveryFolder = { openRecoveryFolder() },
+            )
+        }
+        composable(Routes.CARVE) {
+            CarveScreen(
+                viewModel = viewModel,
+                snackbarHostState = snackbarHostState,
+                onBack = { navController.popBackStack() },
+                onPickImageFile = { imageFileLauncher.launch(arrayOf("*/*")) },
+                onOpenResults = { navController.navigate(Routes.results(ResultFilter.CARVED)) },
+            )
         }
     }
 }
@@ -243,8 +287,6 @@ private fun buildTreePickIntent(documentPath: String): Intent {
 }
 
 private fun takePersistable(viewModel: RecoveryViewModel, uri: Uri, read: Boolean, write: Boolean) {
-    // Access through the app context via the Activity's content resolver is
-    // handled in MainActivity; here we delegate to a helper using the VM's app.
     val context = viewModel.getApplication<Mo3taRecoverApp>()
     val flags = (if (read) Intent.FLAG_GRANT_READ_URI_PERMISSION else 0) or
         (if (write) Intent.FLAG_GRANT_WRITE_URI_PERMISSION else 0)
